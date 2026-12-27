@@ -35,6 +35,12 @@ def app_dir() -> str:
 
 CACHE_PATH = os.path.join(app_dir(), "cache.json")
 
+
+def resource_path(name: str) -> str:
+    """Bundled resource path (PyInstaller onefile extracts to sys._MEIPASS)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
 # Dark clean palette
 BG = "#0f1720"
 CARD = "#182331"
@@ -123,6 +129,10 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("Translator dz")
+        try:
+            root.iconphoto(True, tk.PhotoImage(file=resource_path("icon.png")))
+        except Exception:
+            pass
         root.geometry("500x720")
         root.minsize(460, 640)
         root.configure(bg=BG)

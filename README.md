@@ -23,7 +23,7 @@
 ## بناء الـexe على GitHub (للمطوّر)
 المشروع فيه workflow جاهز: `.github/workflows/build-exe.yml`
 - من تبويب **Actions** في GitHub اختر **Build Translator-dz EXE** ثم **Run workflow**، أو ادفع وسمًا مثل `v0.1.0`.
-- GitHub يبني على Windows بـ PyInstaller (ملف واحد، بلا نافذة سوداء)، ويرفع `Translator-dz.exe` كـ artifact وفي Release.
+- GitHub يبني على Windows بـ PyInstaller (ملف واحد، بلا نافذة سوداء، وبأيقونة البرنامج `icon.ico`)، ويرفع `Translator-dz.exe` كـ artifact وفي Release.
 
 ## التشغيل من المصدر (اختياري)
 1. ثبّت Python من python.org وعلّم على **Add python.exe to PATH**.
@@ -41,6 +41,8 @@
 - `core.py` — منطق التخزين وكشف التغيّر
 - `requirements.txt` — المكتبات
 - `run.bat` — التشغيل من المصدر بضغطة
+- `icon.png` — أيقونة البرنامج عالية الجودة (1024×1024)
+- `icon.ico` — أيقونة الويندوز متعددة الأحجام (16 حتى 256) وتتركّب على الـexe
 - `.github/workflows/build-exe.yml` — بناء الـexe على GitHub
 - `cache.json` — يتنشأ وحدو بجانب البرنامج، فيه ترجماتك المخزنة
 - `tests/` — اختبارات المنطق
