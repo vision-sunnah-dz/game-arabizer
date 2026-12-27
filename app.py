@@ -11,7 +11,8 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from core import TranslationCache, frame_changed, normalize_text, text_is_new
+from core import (SCAN_TOP_PCT, TranslationCache, choose_dialogue_region,
+                  frame_changed, normalize_text, text_is_new)
 
 
 def app_dir() -> str:
@@ -88,17 +89,48 @@ class OcrEngine:
         except Exception:
             self.engine = None
 
-    def read(self, pil_image) -> str:
+    def read_blocks(self, pil_image):
+        """OCR blocks with positions: dicts x/y/w/h/text/confidence (pixels
+        inside pil_image). Empty list if engine unavailable."""
         if self.engine is None:
-            return ""
+            return []
         if self.engine == "tesseract":
             import pytesseract
-            return pytesseract.image_to_string(pil_image, lang="eng").strip()
+            data = pytesseract.image_to_data(
+                pil_image, lang="eng",
+                output_type=pytesseract.Output.DICT)
+            blocks = []
+            for i, text in enumerate(data.get("text", [])):
+                text = (text or "").strip()
+                try:
+                    conf = float(data["conf"][i]) / 100.0
+                except Exception:
+                    conf = 0.0
+                if text:
+                    blocks.append({"x": data["left"][i], "y": data["top"][i],
+                                   "w": data["width"][i], "h": data["height"][i],
+                                   "text": text, "confidence": conf})
+            return blocks
         import numpy as np
         result, _ = self.engine(np.array(pil_image))
-        if not result:
-            return ""
-        return " ".join(i[1] for i in result if i and len(i) > 1).strip()
+        blocks = []
+        for item in result or []:
+            if not item or len(item) < 2:
+                continue
+            box, text = item[0], (item[1] or "").strip()
+            conf = float(item[2]) if len(item) > 2 else 0.75
+            if not text or not box:
+                continue
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            blocks.append({"x": min(xs), "y": min(ys),
+                           "w": max(xs) - min(xs), "h": max(ys) - min(ys),
+                           "text": text, "confidence": conf})
+        blocks.sort(key=lambda b: (b["y"], b["x"]))
+        return blocks
+
+    def read(self, pil_image) -> str:
+        return " ".join(b["text"] for b in self.read_blocks(pil_image)).strip()
 
 
 class Translator:
@@ -133,7 +165,7 @@ class App:
             root.iconphoto(True, tk.PhotoImage(file=resource_path("icon.png")))
         except Exception:
             pass
-        root.geometry("500x720")
+        root.geometry("500x780")
         root.minsize(460, 640)
         root.configure(bg=BG)
         root.attributes("-topmost", True)
@@ -146,6 +178,10 @@ class App:
         self.last_frame = None
         self.last_text = ""
         self.region = PRESETS["حوار سفلي (افتراضي)"]
+        self.auto_region = tk.BooleanVar(value=True)
+        self.detected_region = None
+        self.last_scan = 0.0
+        self.empty_streak = 0
         self.font_size = tk.IntVar(value=22)
         self.opacity = tk.IntVar(value=88)
 
@@ -212,6 +248,23 @@ class App:
 
         # Region
         region_card = self._card("📍 منطقة الحوار")
+        auto_row = tk.Frame(region_card, bg=CARD)
+        auto_row.pack(fill="x", pady=(2, 4))
+        tk.Checkbutton(
+            auto_row, text="🤖 تعرّف تلقائي على موضع الحوار (يفضّل الأسفل)",
+            variable=self.auto_region, command=self._toggle_auto,
+            bg=CARD, fg=TEXT, activebackground=CARD, activeforeground=TEXT,
+            selectcolor=CARD2, font=("Segoe UI", 11, "bold"),
+            anchor="e", cursor="hand2").pack(side="right")
+        tk.Button(auto_row, text="🔍 إعادة المسح", command=self._rescan_now,
+                  bg=CARD2, fg=TEXT, activebackground=CARD, relief="flat",
+                  font=("Segoe UI", 10), pady=4, padx=10,
+                  cursor="hand2").pack(side="left")
+        self.detected_label = tk.Label(
+            region_card, text="المنطقة المكتشفة: لم تُمسح بعد — شغّل الترجمة أو اضغط إعادة المسح.",
+            bg=CARD, fg=GOLD, wraplength=430, justify="right", anchor="e",
+            font=("Segoe UI", 10))
+        self.detected_label.pack(fill="x", pady=(0, 4))
         self.preset_var = tk.StringVar(value="حوار سفلي (افتراضي)")
         combo = ttk.Combobox(region_card, textvariable=self.preset_var,
                              values=list(PRESETS.keys()), state="readonly",
@@ -314,14 +367,71 @@ class App:
             pass
 
     # ---------- region ----------
+    def _toggle_auto(self):
+        if self.auto_region.get():
+            self.last_scan = 0.0
+            self.set_status("التعرّف التلقائي مفعّل: نمسح أسفل الشاشة ونختار موضع الحوار.")
+            self._rescan_now()
+        else:
+            self.set_status("الوضع اليدوي: عدّل المنطقة بالإعدادات والمنزلقات.")
+
+    def _rescan_now(self):
+        self.last_scan = 0.0
+        self.capture_once(True)
+
     def _apply_preset(self, _event=None):
+        self.auto_region.set(False)
         self.region = PRESETS[self.preset_var.get()]
         for key, value in zip("xywh", self.region):
             self.sliders[key].set(value)
 
     def _read_sliders(self):
+        if self.auto_region.get():
+            self.auto_region.set(False)
         self.region = tuple(max(1, self.sliders[k].get()) if k in "wh"
                             else self.sliders[k].get() for k in "xywh")
+
+    def _set_region(self, region, detected=False):
+        self.region = tuple(region)
+        for key, value in zip("xywh", self.region):
+            self.sliders[key].set(value)
+        # Slider callbacks may have flipped auto off; restore if detection.
+        if detected:
+            self.auto_region.set(True)
+            self.detected_region = self.region
+            x, y, w, h = self.region
+            self.detected_label.config(
+                text=f"المنطقة المكتشفة: من اليسار {x}%، من الأعلى {y}%، "
+                     f"العرض {w}%، الارتفاع {h}%")
+            self._show_region_outline()
+
+    def _show_region_outline(self):
+        try:
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            x, y, w, h = self.region
+            px, py = int(sw * x / 100), int(sh * y / 100)
+            pw, ph = int(sw * w / 100), int(sh * h / 100)
+            if not hasattr(self, "outline"):
+                self.outline = tk.Toplevel(self.root)
+                self.outline.overrideredirect(True)
+                self.outline.attributes("-topmost", True)
+                try:
+                    self.outline.attributes("-transparentcolor", "magenta")
+                except Exception:
+                    pass
+                self.outline.configure(bg="magenta")
+                self.outline_canvas = tk.Canvas(self.outline, bg="magenta",
+                                                highlightthickness=0)
+                self.outline_canvas.pack(fill="both", expand=True)
+            self.outline.geometry(f"{pw}x{ph}+{px}+{py}")
+            self.outline_canvas.delete("all")
+            self.outline_canvas.create_rectangle(
+                2, 2, pw - 3, ph - 3, outline=ACCENT, width=3)
+            self.outline.deiconify()
+            self.outline.lift()
+            self.root.after(2500, self.outline.withdraw)
+        except Exception:
+            pass
 
     def _region_pixels(self, monitor):
         x, y, w, h = self.region
@@ -345,6 +455,8 @@ class App:
                 return
             self.running = True
             self.last_frame = None
+            self.last_scan = 0.0
+            self.empty_streak = 0
             self.start_btn.config(text="⏸  إيقاف الترجمة   (F8)", bg=DANGER)
             self.set_status("الترجمة خدامة… نراقب منطقة الحوار.")
             self.worker = threading.Thread(target=self._loop, daemon=True)
@@ -368,8 +480,72 @@ class App:
                 self._capture_and_process(sct, sct.monitors[1], force=force)
         threading.Thread(target=job, daemon=True).start()
 
+    def _scan_dialogue_region(self, sct, monitor):
+        """Scan the bottom of the screen, OCR blocks, pick the dialogue
+        region (biased to the bottom third). Returns (result, box) where
+        result is from choose_dialogue_region; box is the region pixels."""
+        from PIL import Image
+        # Hide our own sticker so it is not OCR'd as game text.
+        self.root.after(0, self.overlay.withdraw)
+        time.sleep(0.06)
+        scan_box = {
+            "left": monitor["left"],
+            "top": monitor["top"] + int(monitor["height"] * SCAN_TOP_PCT / 100),
+            "width": monitor["width"],
+            "height": int(monitor["height"] * (100 - SCAN_TOP_PCT) / 100),
+        }
+        shot = sct.grab(scan_box)
+        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        blocks = self.ocr.read_blocks(img)
+        # Blocks are relative to the scan image; make them screen-relative.
+        y_off = scan_box["top"] - monitor["top"]
+        for b in blocks:
+            b["y"] += y_off
+        result = choose_dialogue_region(
+            blocks, monitor["width"], monitor["height"],
+            previous=self.detected_region,
+            fallback=PRESETS["حوار سفلي (افتراضي)"])
+        self.last_scan = time.time()
+        if result["source"] == "auto":
+            self.root.after(0, self._set_region, result["region"], True)
+            self.region = tuple(result["region"])
+        else:
+            self.root.after(0, self.detected_label.config, {
+                "text": "المنطقة المكتشفة: ما لقينا حوار واضح، نستعمل المنطقة الافتراضية السفلية."})
+            self.region = tuple(result["region"])
+        return result, self._region_pixels(monitor)
+
     def _capture_and_process(self, sct, monitor, force=False):
         from PIL import Image
+        scan_text = ""
+        if self.auto_region.get():
+            due = (time.time() - self.last_scan > 30
+                   or self.detected_region is None
+                   or self.empty_streak >= 3)
+            if force or due:
+                result, box = self._scan_dialogue_region(sct, monitor)
+                scan_text = result["text"] if result["source"] == "auto" else ""
+                self.empty_streak = 0
+                if scan_text and not force and not text_is_new(self.last_text, scan_text):
+                    scan_text = ""
+                if scan_text:
+                    self.last_text = scan_text
+                    t1 = time.time()
+                    try:
+                        arabic, from_cache = self.translator.translate(scan_text)
+                    except Exception:
+                        self.root.after(0, self.set_status,
+                                        "تعذّرت الترجمة — تحقق من الإنترنت.")
+                        return
+                    total = int((time.time() - t1) * 1000)
+                    source = "من الذاكرة ⚡" if from_cache else "من الإنترنت"
+                    self.root.after(0, self._show, scan_text, arabic, total,
+                                    source, box)
+                    return
+                if force:
+                    self.root.after(0, self.set_status,
+                                    "مسحنا أسفل الشاشة: ما كاش حوار واضح درك.")
+                    return
         box = self._region_pixels(monitor)
         shot = sct.grab(box)
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
@@ -383,7 +559,9 @@ class App:
         text = self.ocr.read(img)
         ocr_ms = int((time.time() - t0) * 1000)
         if not text or len(normalize_text(text)) < 3:
+            self.empty_streak += 1
             return
+        self.empty_streak = 0
         if not force and not text_is_new(self.last_text, text):
             return
         self.last_text = text

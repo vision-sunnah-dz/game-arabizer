@@ -87,3 +87,154 @@ class TranslationCache:
 
     def __len__(self):
         return len(self.data)
+
+
+# ---------- automatic dialogue-region detection ----------
+# Blocks are dicts: {"x","y","w","h","text","confidence"(0..1 optional)}
+# Coordinates are pixels inside the scanned image. Regions returned are
+# percentages of the full screen: (x, y, w, h), like the manual presets.
+
+DEFAULT_REGION = (10, 78, 80, 18)
+# Scan starts a little above the bottom third so dialogue boxes sitting at
+# ~60% height are still found, but scoring strongly prefers the bottom.
+SCAN_TOP_PCT = 52
+MIN_AUTO_SCORE = 18.0
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def candidate_bands():
+    """Overlapping horizontal bands (top_pct, bottom_pct) of the screen,
+    densest near the bottom where subtitles usually live."""
+    return [(52, 68), (60, 76), (66, 82), (72, 88), (78, 94), (84, 100)]
+
+
+def block_text_quality(text: str) -> float:
+    """0..1: how much this looks like a real English sentence fragment."""
+    t = (text or "").strip()
+    if len(t) < 3:
+        return 0.0
+    letters = sum(c.isalpha() for c in t)
+    if letters < 3:
+        return 0.0
+    alpha_ratio = letters / len(t)
+    words = [w for w in re.split(r"\s+", t) if any(c.isalpha() for c in w)]
+    if not words:
+        return 0.0
+    avg_word = sum(len(w) for w in words) / len(words)
+    # Real words average ~4-5 chars; OCR noise is 1-2 or one giant blob.
+    word_score = 1.0 if 3 <= avg_word <= 8 else (0.5 if avg_word >= 2 else 0.15)
+    vowel_words = sum(1 for w in words if re.search(r"[aeiouAEIOU]", w))
+    vowel_ratio = vowel_words / len(words)
+    return _clamp(alpha_ratio, 0, 1) * word_score * (0.25 + 0.75 * vowel_ratio)
+
+
+def score_block(block, screen_w: int, screen_h: int) -> float:
+    """Score one OCR block as dialogue: text amount/quality, confidence,
+    bottom bias, horizontal centeredness, sane size."""
+    text = block.get("text", "")
+    quality = block_text_quality(text)
+    if quality <= 0:
+        return 0.0
+    chars = len(normalize_text(text))
+    conf = block.get("confidence")
+    conf = 0.75 if conf is None else _clamp(float(conf), 0.0, 1.0)
+    if conf < 0.35:
+        return 0.0
+    cx = (block["x"] + block["w"] / 2) / max(1, screen_w)
+    cy = (block["y"] + block["h"] / 2) / max(1, screen_h)
+    # Bottom bias: subtitles usually in the bottom third (cy >= 0.67).
+    if cy >= 0.67:
+        bottom = 1.0 + (cy - 0.67) * 1.2          # up to ~1.4 at very bottom
+    elif cy >= 0.52:
+        bottom = 0.55 + (cy - 0.52) * 3.0         # rises to 1.0 at 0.67
+    else:
+        bottom = 0.25                              # top text: HUD/menus, unlikely
+    centered = 1.0 - min(1.0, abs(cx - 0.5) * 1.6) * 0.45
+    width_frac = block["w"] / max(1, screen_w)
+    height_frac = block["h"] / max(1, screen_h)
+    size = 1.0
+    if width_frac < 0.04 or height_frac < 0.008:
+        size = 0.4                                 # tiny: icons/numbers
+    if width_frac > 0.95 or height_frac > 0.25:
+        size = 0.5                                 # huge: probably not a subtitle line
+    return chars * quality * conf * bottom * centered * size
+
+
+def region_iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def smooth_region(old, new, alpha: float = 0.5):
+    """Blend toward the new region so the box does not jump around."""
+    if old is None:
+        return tuple(int(round(v)) for v in new)
+    return tuple(int(round(o + (n - o) * alpha)) for o, n in zip(old, new))
+
+
+def _blocks_bbox_region(blocks, screen_w, screen_h, pad_x=4.0, pad_y=3.0):
+    x1 = min(b["x"] for b in blocks) / screen_w * 100
+    y1 = min(b["y"] for b in blocks) / screen_h * 100
+    x2 = max(b["x"] + b["w"] for b in blocks) / screen_w * 100
+    y2 = max(b["y"] + b["h"] for b in blocks) / screen_h * 100
+    x = _clamp(x1 - pad_x, 0, 95)
+    y = _clamp(y1 - pad_y, 0, 95)
+    w = _clamp((x2 + pad_x) - x, 15, 100 - x)
+    h = _clamp((y2 + pad_y) - y, 6, 100 - y)
+    return (int(round(x)), int(round(y)), int(round(w)), int(round(h)))
+
+
+def choose_dialogue_region(blocks, screen_w, screen_h, previous=None,
+                           fallback=DEFAULT_REGION):
+    """Pick the densest stable dialogue region from OCR blocks.
+
+    Returns dict: region (pct tuple), score, text, source auto/fallback.
+    previous: last auto region; gets a stability bonus so a similar-scoring
+    band does not steal the box every scan.
+    """
+    scored = []
+    for b in blocks or []:
+        s = score_block(b, screen_w, screen_h)
+        if s > 0:
+            scored.append((s, b))
+    if not scored:
+        return {"region": tuple(fallback), "score": 0.0, "text": "",
+                "source": "fallback"}
+
+    best = None
+    for top, bottom in candidate_bands():
+        in_band = [(s, b) for s, b in scored
+                   if top <= (b["y"] + b["h"] / 2) / screen_h * 100 < bottom
+                   or (bottom == 100 and (b["y"] + b["h"] / 2) / screen_h * 100 >= top)]
+        if not in_band:
+            continue
+        band_blocks = [b for _, b in in_band]
+        score = sum(s for s, _ in in_band)
+        # Density bonus: several lines stacked = dialogue box, not HUD.
+        if len(band_blocks) >= 2:
+            score *= 1.15
+        region = _blocks_bbox_region(band_blocks, screen_w, screen_h)
+        if previous is not None:
+            score *= 1.0 + 0.35 * region_iou(previous, region)
+        if best is None or score > best["score"]:
+            text = " ".join(b.get("text", "").strip() for b in
+                            sorted(band_blocks, key=lambda b: (b["y"], b["x"])))
+            best = {"region": region, "score": score,
+                    "text": normalize_text(text) and text.strip(),
+                    "source": "auto"}
+
+    if best is None or best["score"] < MIN_AUTO_SCORE:
+        return {"region": tuple(fallback),
+                "score": 0.0 if best is None else best["score"],
+                "text": "", "source": "fallback"}
+    if previous is not None and region_iou(previous, best["region"]) > 0.3:
+        best["region"] = smooth_region(previous, best["region"])
+    return best
