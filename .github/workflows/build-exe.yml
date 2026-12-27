@@ -1,4 +1,4 @@
-name: Build GameArabizer EXE
+name: Build Translator-dz EXE
 
 on:
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
 
       - name: Build EXE (one file, windowed)
         run: >
-          pyinstaller --onefile --windowed --name GameArabizer
+          pyinstaller --onefile --windowed --name Translator-dz
           --collect-all rapidocr_onnxruntime
           --hidden-import arabic_reshaper
           --hidden-import bidi.algorithm
@@ -41,12 +41,12 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GameArabizer-windows
-          path: dist/GameArabizer.exe
+          name: Translator-dz-windows
+          path: dist/Translator-dz.exe
           if-no-files-found: error
 
       - name: Publish release (tags and manual runs)
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/GameArabizer.exe
+          files: dist/Translator-dz.exe
           generate_release_notes: true
