@@ -1,4 +1,4 @@
-# مُعرّب الألعاب — Game Arabizer
+# Translator dz
 
 برنامج ويندوز يترجم حوار اللعبة من **الإنجليزية إلى العربية** مباشرة، ويعرض الترجمة كملصق فوق اللعبة. ما يمسّش ملفات اللعبة، يخدم مع أي لعبة رسمية أو غير رسمية.
 
@@ -9,7 +9,7 @@
 4. يعرض زمن الترجمة وإحصائيات الذاكرة باش تشوف السرعة بنفسك.
 
 ## التشغيل الأسهل: ملف exe واحد
-1. نزّل **GameArabizer.exe** من صفحة Releases في GitHub.
+1. نزّل **Translator-dz.exe** من صفحة Releases في GitHub.
 2. اضغط عليه مرتين. ما يحتاجش Python ولا تثبيت.
 3. إذا ظهر تحذير Windows SmartScreen (لأن البرنامج جديد وغير موقّع)، اضغط **More info** ثم **Run anyway**.
 4. شغّل اللعبة في وضع **Windowed** أو **Borderless** (ماشي Fullscreen حصري).
@@ -22,8 +22,8 @@
 
 ## بناء الـexe على GitHub (للمطوّر)
 المشروع فيه workflow جاهز: `.github/workflows/build-exe.yml`
-- من تبويب **Actions** في GitHub اختر **Build GameArabizer EXE** ثم **Run workflow**، أو ادفع وسمًا مثل `v0.1.0`.
-- GitHub يبني على Windows بـ PyInstaller (ملف واحد، بلا نافذة سوداء)، ويرفع `GameArabizer.exe` كـ artifact وفي Release.
+- من تبويب **Actions** في GitHub اختر **Build Translator-dz EXE** ثم **Run workflow**، أو ادفع وسمًا مثل `v0.1.0`.
+- GitHub يبني على Windows بـ PyInstaller (ملف واحد، بلا نافذة سوداء)، ويرفع `Translator-dz.exe` كـ artifact وفي Release.
 
 ## التشغيل من المصدر (اختياري)
 1. ثبّت Python من python.org وعلّم على **Add python.exe to PATH**.

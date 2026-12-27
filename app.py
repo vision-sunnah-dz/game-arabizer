@@ -1,4 +1,4 @@
-"""Game Arabizer — live EN->AR overlay translator for PC games (Windows).
+"""Translator dz — live EN->AR overlay translator for PC games (Windows).
 
 Watches only the dialogue region, OCRs English when it changes, translates
 online to Arabic (Google, free, with cache), shows Arabic as a sticker
@@ -16,7 +16,7 @@ from core import TranslationCache, frame_changed, normalize_text, text_is_new
 
 def app_dir() -> str:
     """Folder for cache.json: beside the exe when frozen, else script dir.
-    Falls back to %APPDATA%\\GameArabizer if not writable."""
+    Falls back to %APPDATA%\\Translator-dz if not writable."""
     if getattr(sys, "frozen", False):
         base = os.path.dirname(sys.executable)
     else:
@@ -28,7 +28,7 @@ def app_dir() -> str:
         os.remove(probe)
         return base
     except Exception:
-        fallback = os.path.join(os.environ.get("APPDATA", base), "GameArabizer")
+        fallback = os.path.join(os.environ.get("APPDATA", base), "Translator-dz")
         os.makedirs(fallback, exist_ok=True)
         return fallback
 
@@ -122,7 +122,7 @@ class Translator:
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("مُعرّب الألعاب | Game Arabizer")
+        root.title("Translator dz")
         root.geometry("500x720")
         root.minsize(460, 640)
         root.configure(bg=BG)
@@ -181,7 +181,7 @@ class App:
     def _build_ui(self):
         header = tk.Frame(self.root, bg=BG)
         header.pack(fill="x", padx=14, pady=(14, 2))
-        tk.Label(header, text="🎮 مُعرّب الألعاب", bg=BG, fg=TEXT,
+        tk.Label(header, text="🎮 Translator dz", bg=BG, fg=TEXT,
                  font=("Segoe UI", 20, "bold")).pack(anchor="e")
         tk.Label(header, text="ترجمة حية فوق اللعبة  •  English → العربية  •  مجاني",
                  bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="e")

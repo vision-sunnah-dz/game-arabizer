@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Game Arabizer
+title Translator dz
 cd /d "%~dp0"
 echo Installing libraries (first time only)...
 python -m pip install -r requirements.txt
@@ -10,6 +10,6 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo Starting Game Arabizer...
+echo Starting Translator dz...
 python app.py
 pause

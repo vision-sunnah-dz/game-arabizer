@@ -1,4 +1,4 @@
-"""Core logic for Game Arabizer prototype: cache + change detection.
+"""Core logic for Translator dz prototype: cache + change detection.
 
 Kept dependency-free so it can be unit-tested anywhere.
 """
