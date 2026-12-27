@@ -74,3 +74,86 @@ class TestCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from core import (DEFAULT_REGION, block_text_quality, candidate_bands,
+                  choose_dialogue_region, region_iou, score_block,
+                  smooth_region)
+
+W, H = 1920, 1080
+
+
+def blk(x, y, w, h, text, conf=0.95):
+    return {"x": x, "y": y, "w": w, "h": h, "text": text, "confidence": conf}
+
+
+class TestAutoRegion(unittest.TestCase):
+    def test_bottom_subtitle_beats_top_hud(self):
+        blocks = [
+            blk(40, 30, 300, 30, "Health and stamina bars here"),
+            blk(460, 920, 1000, 42, "We need to leave this place before night falls"),
+        ]
+        r = choose_dialogue_region(blocks, W, H)
+        self.assertEqual(r["source"], "auto")
+        self.assertGreaterEqual(r["region"][1], 78)
+        self.assertIn("leave this place", r["text"])
+
+    def test_dialogue_box_two_lines(self):
+        blocks = [
+            blk(500, 800, 900, 40, "I have been waiting for you, traveler."),
+            blk(560, 848, 780, 40, "The gate to the north is finally open."),
+            blk(30, 980, 180, 28, "12 / 30"),
+        ]
+        r = choose_dialogue_region(blocks, W, H)
+        self.assertEqual(r["source"], "auto")
+        x, y, w, h = r["region"]
+        self.assertTrue(65 <= y <= 78)
+        self.assertGreaterEqual(h, 8)
+        self.assertIn("waiting for you", r["text"])
+
+    def test_no_text_falls_back(self):
+        r = choose_dialogue_region([], W, H)
+        self.assertEqual(r["source"], "fallback")
+        self.assertEqual(r["region"], DEFAULT_REGION)
+
+    def test_noise_and_numbers_fall_back(self):
+        blocks = [blk(900, 950, 200, 30, "123 456", 0.9),
+                  blk(200, 900, 120, 24, "xkz qwr", 0.4)]
+        r = choose_dialogue_region(blocks, W, H)
+        self.assertEqual(r["source"], "fallback")
+
+    def test_low_confidence_ignored(self):
+        blocks = [blk(460, 920, 1000, 42,
+                      "We need to leave this place before night falls", 0.2)]
+        self.assertEqual(choose_dialogue_region(blocks, W, H)["source"],
+                         "fallback")
+
+    def test_stability_previous_region_wins_close_call(self):
+        prev = (20, 80, 60, 12)
+        blocks = [
+            blk(420, 900, 1080, 40, "Follow me and stay close to the wall now"),
+            blk(420, 700, 1080, 40, "A slightly longer line of dialogue up here ok"),
+        ]
+        r = choose_dialogue_region(blocks, W, H, previous=prev)
+        self.assertGreater(r["region"][1], 74)
+
+    def test_bottom_bias_scoring(self):
+        top = score_block(blk(460, 80, 1000, 42, "The same sentence of dialogue here"), W, H)
+        bottom = score_block(blk(460, 920, 1000, 42, "The same sentence of dialogue here"), W, H)
+        self.assertGreater(bottom, top * 2)
+
+    def test_text_quality(self):
+        self.assertGreater(block_text_quality("Where are you going now?"), 0.6)
+        self.assertEqual(block_text_quality("12345"), 0.0)
+        self.assertLess(block_text_quality("xkzqwr"), 0.3)
+
+    def test_bands_cover_bottom(self):
+        bands = candidate_bands()
+        self.assertEqual(bands[-1][1], 100)
+        self.assertTrue(all(b[0] >= 52 for b in bands))
+
+    def test_iou_and_smooth(self):
+        self.assertAlmostEqual(region_iou((0, 0, 50, 50), (0, 0, 50, 50)), 1.0)
+        self.assertEqual(region_iou((0, 0, 10, 10), (50, 50, 10, 10)), 0.0)
+        self.assertEqual(smooth_region((10, 80, 80, 16), (20, 84, 70, 12)),
+                         (15, 82, 75, 14))
