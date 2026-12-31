@@ -157,3 +157,54 @@ class TestAutoRegion(unittest.TestCase):
         self.assertEqual(region_iou((0, 0, 10, 10), (50, 50, 10, 10)), 0.0)
         self.assertEqual(smooth_region((10, 80, 80, 16), (20, 84, 70, 12)),
                          (15, 82, 75, 14))
+
+
+class TestFallbackDecision(unittest.TestCase):
+    def test_auto_text_wins(self):
+        from core import fallback_decision
+        r = fallback_decision(
+            {"source": "auto", "text": "We must go now"},
+            "Some other line here")
+        self.assertEqual(r["action"], "translate")
+        self.assertEqual(r["source"], "auto")
+
+    def test_fallback_text_used_when_auto_empty(self):
+        from core import fallback_decision
+        r = fallback_decision(
+            {"source": "fallback", "text": ""},
+            "Follow me to the village")
+        self.assertEqual(r["action"], "translate")
+        self.assertEqual(r["source"], "fallback")
+        self.assertEqual(r["text"], "Follow me to the village")
+
+    def test_none_when_both_empty_or_noise(self):
+        from core import fallback_decision
+        self.assertEqual(fallback_decision(
+            {"source": "fallback", "text": ""}, "")["action"], "none")
+        self.assertEqual(fallback_decision(
+            {"source": "fallback", "text": ""}, "123 456")["action"], "none")
+        self.assertEqual(fallback_decision(None, "xkz qwr")["action"], "none")
+
+    def test_meaningful_text_filter(self):
+        from core import is_meaningful_text
+        self.assertTrue(is_meaningful_text("Where are you going?"))
+        self.assertTrue(is_meaningful_text("Hello there"))
+        self.assertFalse(is_meaningful_text(""))
+        self.assertFalse(is_meaningful_text("12345"))
+        self.assertFalse(is_meaningful_text("|| :: .."))
+
+    def test_clean_blocks_drops_noise_and_low_confidence(self):
+        from core import blocks_to_text, clean_ocr_blocks
+        blocks = [
+            {"x": 0, "y": 50, "w": 300, "h": 30,
+             "text": "second line here", "confidence": 0.9},
+            {"x": 0, "y": 10, "w": 300, "h": 30,
+             "text": "First line of dialogue", "confidence": 0.9},
+            {"x": 0, "y": 90, "w": 100, "h": 20,
+             "text": "123 456", "confidence": 0.95},
+            {"x": 0, "y": 120, "w": 300, "h": 30,
+             "text": "low confidence words here", "confidence": 0.1},
+        ]
+        self.assertEqual(len(clean_ocr_blocks(blocks)), 2)
+        self.assertEqual(blocks_to_text(blocks),
+                         "First line of dialogue second line here")
