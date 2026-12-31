@@ -208,3 +208,75 @@ class TestFallbackDecision(unittest.TestCase):
         self.assertEqual(len(clean_ocr_blocks(blocks)), 2)
         self.assertEqual(blocks_to_text(blocks),
                          "First line of dialogue second line here")
+
+
+class TestSettingsAndAppearanceTest(unittest.TestCase):
+    def test_defaults_and_clamping(self):
+        from core import DEFAULT_SETTINGS, normalize_settings
+        self.assertEqual(normalize_settings(None), DEFAULT_SETTINGS)
+        self.assertEqual(normalize_settings("junk"), DEFAULT_SETTINGS)
+        s = normalize_settings({
+            "app_font_size": 99, "translation_font_size": 3,
+            "opacity": 500, "translation_font_family": "Comic",
+            "translation_font_weight": "heavy", "auto_region": "yes",
+            "region": [-5, 200, 0, 999]})
+        self.assertEqual(s["app_font_size"], 15)
+        self.assertEqual(s["translation_font_size"], 14)
+        self.assertEqual(s["opacity"], 100)
+        self.assertEqual(s["translation_font_family"], "Tajawal")
+        self.assertEqual(s["translation_font_weight"], "bold")
+        self.assertTrue(s["auto_region"])
+        self.assertEqual(s["region"], [0, 95, 5, 100])
+
+    def test_settings_round_trip_and_corrupt_file(self):
+        from core import load_settings, save_settings
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            saved = save_settings(path, {
+                "app_font_size": 13, "translation_font_family": "Cairo",
+                "translation_font_weight": "medium",
+                "translation_font_size": 30, "opacity": 70,
+                "auto_region": False, "region": [5, 70, 90, 25]})
+            self.assertEqual(load_settings(path), saved)
+            self.assertEqual(saved["translation_font_family"], "Cairo")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("not json{{{")
+            self.assertEqual(load_settings(path)["app_font_size"], 11)
+            self.assertEqual(
+                load_settings(os.path.join(d, "missing.json"))["opacity"], 88)
+
+    def test_translation_font_spec(self):
+        from core import translation_font_spec
+        self.assertEqual(translation_font_spec({}), ("Tajawal", 22, "bold"))
+        self.assertEqual(
+            translation_font_spec({"translation_font_weight": "medium",
+                                   "translation_font_size": 28}),
+            ("Tajawal Medium", 28, "normal"))
+        self.assertEqual(
+            translation_font_spec({"translation_font_weight": "normal"}),
+            ("Tajawal", 22, "normal"))
+        # Cairo is bundled ExtraBold only, whatever weight is chosen.
+        self.assertEqual(
+            translation_font_spec({"translation_font_family": "Cairo",
+                                   "translation_font_weight": "normal"}),
+            ("Cairo ExtraBold", 22, "bold"))
+
+    def test_timer_never_hides_real_translation(self):
+        from core import TEST_TEXT, test_timer_should_hide
+        self.assertTrue(test_timer_should_hide(3, 3, False))
+        self.assertFalse(test_timer_should_hide(3, 4, False))  # replaced
+        self.assertFalse(test_timer_should_hide(3, 3, True))   # real shown
+        self.assertIn("اختبار ظهور الترجمة", TEST_TEXT)
+        self.assertGreater(len(TEST_TEXT), 60)  # realistic two-line sample
+
+    def test_overlay_position_bottom_centre_and_clamped(self):
+        from core import overlay_position
+        box = {"left": 192, "top": 842, "width": 1536, "height": 194}
+        x, y = overlay_position(box, 800, 90, 1920, 1080)
+        self.assertEqual(x, 192 + (1536 - 800) // 2)
+        self.assertEqual(y, 842 + 194 - 90)
+        # Sticker wider/taller than screen space stays fully on-screen.
+        x, y = overlay_position(
+            {"left": 1800, "top": 1000, "width": 200, "height": 100},
+            900, 200, 1920, 1080)
+        self.assertEqual((x, y), (1920 - 900, 1080 - 200))
