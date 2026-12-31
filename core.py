@@ -272,6 +272,123 @@ def blocks_to_text(blocks) -> str:
                     for b in clean_ocr_blocks(blocks)).strip()
 
 
+# ---------- settings (fonts / appearance) ----------
+# Persisted in settings.json beside cache.json. Pure validation here so it
+# is unit-testable; app.py only reads/writes the file.
+
+DEFAULT_SETTINGS = {
+    "app_font_size": 11,               # interface font size (pt)
+    "translation_font_family": "Tajawal",   # Tajawal | Cairo
+    "translation_font_weight": "bold",      # normal | medium | bold
+    "translation_font_size": 22,       # sticker font size (pt)
+    "opacity": 88,                     # sticker opacity %
+    "auto_region": True,
+    "region": list(DEFAULT_REGION),    # manual/detected region % [x,y,w,h]
+}
+
+_FONT_FAMILIES = ("Tajawal", "Cairo")
+_FONT_WEIGHTS = ("normal", "medium", "bold")
+
+
+def _clamp_int(value, lo, hi, default):
+    try:
+        return int(_clamp(int(round(float(value))), lo, hi))
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_settings(raw) -> dict:
+    """Merge raw (possibly corrupt/partial) settings over the defaults,
+    clamping every value to a sane range. Never raises."""
+    out = dict(DEFAULT_SETTINGS)
+    out["region"] = list(DEFAULT_REGION)
+    if not isinstance(raw, dict):
+        return out
+    out["app_font_size"] = _clamp_int(raw.get("app_font_size"), 9, 15, 11)
+    out["translation_font_size"] = _clamp_int(
+        raw.get("translation_font_size"), 14, 40, 22)
+    out["opacity"] = _clamp_int(raw.get("opacity"), 40, 100, 88)
+    family = raw.get("translation_font_family")
+    if family in _FONT_FAMILIES:
+        out["translation_font_family"] = family
+    weight = raw.get("translation_font_weight")
+    if weight in _FONT_WEIGHTS:
+        out["translation_font_weight"] = weight
+    if isinstance(raw.get("auto_region"), bool):
+        out["auto_region"] = raw["auto_region"]
+    region = raw.get("region")
+    if isinstance(region, (list, tuple)) and len(region) == 4:
+        x, y, w, h = region
+        out["region"] = [
+            _clamp_int(x, 0, 95, DEFAULT_REGION[0]),
+            _clamp_int(y, 0, 95, DEFAULT_REGION[1]),
+            _clamp_int(w, 5, 100, DEFAULT_REGION[2]),
+            _clamp_int(h, 5, 100, DEFAULT_REGION[3]),
+        ]
+    return out
+
+
+def load_settings(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return normalize_settings(json.load(f))
+    except Exception:
+        return normalize_settings(None)
+
+
+def save_settings(path: str, settings: dict) -> dict:
+    """Write normalized settings atomically; returns what was written."""
+    data = normalize_settings(settings)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    return data
+
+
+def translation_font_spec(settings: dict):
+    """(family, size, weight) for the sticker/preview from settings.
+
+    Bundled weights: Tajawal Regular/Medium/Bold, Cairo ExtraBold only,
+    so Cairo always renders extra-bold whatever weight is chosen.
+    """
+    s = normalize_settings(settings)
+    size = s["translation_font_size"]
+    if s["translation_font_family"] == "Cairo":
+        return ("Cairo ExtraBold", size, "bold")
+    if s["translation_font_weight"] == "medium":
+        return ("Tajawal Medium", size, "normal")
+    return ("Tajawal", size, s["translation_font_weight"])
+
+
+# ---------- permanent appearance test ----------
+# A realistic two-line Arabic sample shown with exactly the current
+# sticker style, so size/shape/appearance can be judged before real
+# translation is placed over the game.
+TEST_TEXT = ("اختبار ظهور الترجمة: هكذا سيبدو الحوار مترجمًا فوق اللعبة، "
+             "بنفس الخط والحجم والشفافية. "
+             "إذا كان هذا النص واضحًا ومقروءًا، فالإعدادات مناسبة.")
+TEST_DURATION_MS = 5000        # manual test
+START_TEST_DURATION_MS = 1500  # brief test shown when pressing Start
+
+
+def test_timer_should_hide(test_token: int, current_token: int,
+                           real_translation_shown: bool) -> bool:
+    """The test timer may hide the sticker only if nothing replaced the
+    test meanwhile (a real translation bumps the token and must stay)."""
+    return test_token == current_token and not real_translation_shown
+
+
+def overlay_position(box, sticker_w: int, sticker_h: int,
+                     screen_w: int, screen_h: int):
+    """Bottom-centre of the dialogue box, clamped fully on-screen."""
+    x = box["left"] + max(0, (box["width"] - sticker_w) // 2)
+    y = box["top"] + max(0, box["height"] - sticker_h)
+    x = max(0, min(x, max(0, screen_w - sticker_w)))
+    y = max(0, min(y, max(0, screen_h - sticker_h)))
+    return int(x), int(y)
+
+
 def fallback_decision(auto_result, fallback_text: str) -> dict:
     """Decide what to translate after an auto scan.
 

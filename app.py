@@ -12,9 +12,12 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from core import (SCAN_TOP_PCT, TranslationCache, blocks_to_text,
+from core import (SCAN_TOP_PCT, START_TEST_DURATION_MS, TEST_DURATION_MS,
+                  TEST_TEXT, TranslationCache, blocks_to_text,
                   choose_dialogue_region, fallback_decision, frame_changed,
-                  is_meaningful_text, normalize_text, text_is_new)
+                  is_meaningful_text, load_settings, normalize_text,
+                  overlay_position, save_settings, test_timer_should_hide,
+                  text_is_new, translation_font_spec)
 
 
 def app_dir() -> str:
@@ -37,6 +40,7 @@ def app_dir() -> str:
 
 
 CACHE_PATH = os.path.join(app_dir(), "cache.json")
+SETTINGS_PATH = os.path.join(os.path.dirname(CACHE_PATH), "settings.json")
 
 
 def resource_path(name: str) -> str:
@@ -44,7 +48,7 @@ def resource_path(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 
 # Professional Arabic fonts bundled with the program (Tajawal + Cairo,
 # OFL-licensed; see fonts/*-OFL.txt). Registered privately on Windows so
@@ -117,6 +121,10 @@ PRESETS = {
     "حوار علوي": (10, 4, 80, 18),
     "وسط الشاشة": (15, 40, 70, 20),
 }
+
+# Translation-font weight: canonical value (settings.json) <-> Arabic label.
+WEIGHT_LABELS = {"normal": "عادي", "medium": "متوسط", "bold": "عريض"}
+WEIGHT_VALUES = {label: value for value, label in WEIGHT_LABELS.items()}
 
 
 def shape_arabic(text: str) -> str:
@@ -260,8 +268,8 @@ class App:
             root.iconphoto(True, tk.PhotoImage(file=resource_path("icon.png")))
         except Exception:
             pass
-        root.geometry("980x700")
-        root.minsize(900, 620)
+        root.geometry("1040x820")
+        root.minsize(960, 700)
         root.configure(bg=BG)
         root.attributes("-topmost", True)
 
@@ -272,28 +280,46 @@ class App:
         self.worker = None
         self.last_frame = None
         self.last_text = ""
-        self.region = PRESETS["حوار سفلي (افتراضي)"]
-        self.auto_region = tk.BooleanVar(value=True)
+        # Persisted appearance settings (fonts/opacity/region), restored.
+        self.settings = load_settings(SETTINGS_PATH)
+        self.region = tuple(self.settings["region"])
+        self.auto_region = tk.BooleanVar(value=self.settings["auto_region"])
         self.detected_region = None
         self.last_scan = 0.0
         self.empty_streak = 0
-        self.font_size = tk.IntVar(value=22)
-        self.opacity = tk.IntVar(value=88)
+        self.app_font_size = tk.IntVar(value=self.settings["app_font_size"])
+        self.trans_family = tk.StringVar(
+            value=self.settings["translation_font_family"])
+        self.trans_weight = tk.StringVar(
+            value=WEIGHT_LABELS[self.settings["translation_font_weight"]])
+        self.font_size = tk.IntVar(
+            value=self.settings["translation_font_size"])
+        self.opacity = tk.IntVar(value=self.settings["opacity"])
         self.last_ocr_time = 0.0
-        self._preview_token = 0
+        self._overlay_token = 0
         self._overlay_visible = False
+        self._test_visible = False
+        self._real_shown = False
+        self._start_generation = 0
+        self._save_after_id = None
         register_bundled_fonts(root)
 
         self._style()
         self._build_ui()
         self._build_overlay()
         self._bind_hotkeys()
+        self._record_base_fonts()
+        self._apply_app_font_size()
+        self._apply_overlay_style()
+        for var in (self.app_font_size, self.trans_family, self.trans_weight,
+                    self.font_size, self.opacity):
+            var.trace_add("write", lambda *_a: self._on_font_settings_changed())
         self._refresh_stats()
         if self.ocr.engine is None:
             self.set_status("تنبيه: محرك قراءة النص غير متاح، لن تعمل الترجمة.")
             self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
         else:
-            self.set_status("جاهز. اضغط «بدء الترجمة» أو F8، واجعل اللعبة في وضع Borderless أو Windowed.")
+            self.set_status("جاهز. اضغط «اختبار ظهور الترجمة» لمعاينة حجم الملصق وشكله، أو «بدء الترجمة» (F8). اجعل اللعبة في وضع Borderless أو Windowed.")
             self.set_diag("لم يبدأ الفحص بعد.")
 
     # ---------- styling ----------
@@ -370,7 +396,7 @@ class App:
             self._logo_img = img.subsample(max(1, img.width() // 92))
             logo = tk.Label(right_head, image=self._logo_img, bg=BG, cursor="hand2")
             logo.pack(side="right", padx=(14, 0))
-            logo.bind("<Button-1>", lambda e: self._preview_overlay())
+            logo.bind("<Button-1>", lambda e: self._show_test_overlay())
         except Exception:
             self._logo_img = None
         titles = tk.Frame(right_head, bg=BG)
@@ -387,7 +413,7 @@ class App:
         cols.pack(fill="both", expand=True, padx=22, pady=4)
         main_col = tk.Frame(cols, bg=BG)
         main_col.pack(side="right", fill="both", expand=True, padx=(8, 0))
-        side_col = tk.Frame(cols, bg=BG, width=360)
+        side_col = tk.Frame(cols, bg=BG, width=380)
         side_col.pack(side="left", fill="y", padx=(0, 8))
         side_col.pack_propagate(False)
 
@@ -403,6 +429,15 @@ class App:
                   bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
                   relief="flat", highlightbackground=BORDER, highlightthickness=1,
                   font=(FONT, 13, "bold"), pady=12, cursor="hand2").pack(fill="x", pady=(0, 10))
+        # permanent appearance test: judge size/shape before real translation
+        self.test_btn = tk.Button(
+            main_col, text="🧪   اختبار ظهور الترجمة",
+            command=lambda: self._show_test_overlay(),
+            bg="#2b2108", fg=GOLD, activebackground="#3a2d0c",
+            activeforeground=GOLD, relief="flat",
+            highlightbackground=GOLD, highlightthickness=1,
+            font=(FONT, 13, "bold"), pady=12, cursor="hand2")
+        self.test_btn.pack(fill="x", pady=(0, 10))
 
         # auto-detect card (target icon + switch both toggle)
         auto_card = self._card(main_col)
@@ -451,24 +486,42 @@ class App:
                              font=(FONT, 9))
         self.diag.pack(fill="x", pady=(6, 2))
 
-        # settings column: sliders + live preview (eye = overlay preview)
-        settings = self._card(side_col, "إعدادات الترجمة", icon="👁",
-                              icon_cmd=self._preview_overlay)
+        # settings column: font controls + live preview (eye = test sticker)
+        settings = self._card(side_col, "إعدادات الخطوط والترجمة", icon="👁",
+                              icon_cmd=self._show_test_overlay)
         settings.pack(fill="both", expand=True)
+        for label, var, values in (
+                ("خط الترجمة", self.trans_family, ["Tajawal", "Cairo"]),
+                ("وزن خط الترجمة", self.trans_weight,
+                 [WEIGHT_LABELS[w] for w in ("normal", "medium", "bold")])):
+            row = tk.Frame(settings, bg=CARD)
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=label, bg=CARD, fg=TEXT, anchor="e",
+                     font=(FONT, 11)).pack(side="right", padx=(8, 0))
+            ttk.Combobox(row, textvariable=var, values=values,
+                         state="readonly", font=(FONT, 11),
+                         width=14).pack(side="left", fill="x", expand=True)
         self._slider(settings, "حجم خط الترجمة", self.font_size, 14, 40,
-                     cmd=lambda _v: self._apply_overlay_style(), suffix=" px")
+                     suffix=" px")
         self._slider(settings, "شفافية الملصق", self.opacity, 40, 100,
-                     cmd=lambda _v: self._apply_overlay_style(), suffix="%")
+                     suffix="%")
+        self._slider(settings, "حجم خط التطبيق", self.app_font_size, 9, 15,
+                     suffix=" pt")
+        # In-app preview: same text/colors/padding/font as the real sticker.
         self.preview = tk.Label(
-            settings, text=shape_arabic("هذا مثال على ترجمة النص داخل اللعبة"),
-            bg="#0d2b1d", fg="#ffe9a8", font=(FONT, 22, "bold"),
-            padx=14, pady=12, wraplength=300, justify="center", cursor="hand2")
-        self.preview.pack(fill="x", pady=(12, 8))
-        self.preview.bind("<Button-1>", lambda e: self._preview_overlay())
-        tk.Button(settings, text="👁  إظهار المعاينة فوق الشاشة",
-                  command=self._preview_overlay, bg=CARD2, fg=TEXT,
-                  activebackground=CARD, activeforeground=TEXT, relief="flat",
-                  font=(FONT, 11), pady=8, cursor="hand2").pack(fill="x")
+            settings, text=shape_arabic(TEST_TEXT),
+            bg="black", fg="#ffe9a8", font=(FONT, 22, "bold"),
+            padx=18, pady=10, wraplength=320, justify="center",
+            highlightbackground=ACCENT_BRIGHT, highlightthickness=1,
+            cursor="hand2")
+        self.preview.pack(fill="x", pady=(10, 8))
+        self.preview.bind("<Button-1>", lambda e: self._show_test_overlay())
+        tk.Button(settings, text="🧪  اختبار ظهور الترجمة فوق اللعبة",
+                  command=self._show_test_overlay, bg="#2b2108", fg=GOLD,
+                  activebackground="#3a2d0c", activeforeground=GOLD,
+                  relief="flat", highlightbackground=GOLD,
+                  highlightthickness=1,
+                  font=(FONT, 11, "bold"), pady=8, cursor="hand2").pack(fill="x")
 
         # ---------- advanced manual region (gear toggles) ----------
         self.advanced = self._card(self.root, "⚙  إعدادات متقدمة — منطقة الحوار اليدوية")
@@ -537,6 +590,7 @@ class App:
     def _flip_auto(self):
         self.auto_region.set(not self.auto_region.get())
         self._sync_auto_switch()
+        self._schedule_save_settings()
         self._toggle_auto()
 
     def _sync_auto_switch(self):
@@ -550,12 +604,12 @@ class App:
         if self._advanced_open:
             self.advanced.pack_forget()
             self._advanced_open = False
-            self.root.geometry("980x700")
+            self.root.geometry("1040x820")
         else:
             self.advanced.pack(fill="x", padx=22, pady=6,
                                before=self.footer)
             self._advanced_open = True
-            self.root.geometry("980x960")
+            self.root.geometry("1040x1060")
 
     def _open_cache_folder(self):
         folder = os.path.dirname(CACHE_PATH) or "."
@@ -578,6 +632,92 @@ class App:
             self.start_btn.config(text="▶   ابدأ الترجمة      (F8)", bg=ACCENT)
             self.status_pill.config(text="●  جاهز للترجمة", fg=ACCENT_BRIGHT)
 
+    # ---------- fonts / settings ----------
+    def _current_settings(self):
+        return {
+            "app_font_size": self.app_font_size.get(),
+            "translation_font_family": self.trans_family.get(),
+            "translation_font_weight": WEIGHT_VALUES.get(
+                self.trans_weight.get(), "bold"),
+            "translation_font_size": self.font_size.get(),
+            "opacity": self.opacity.get(),
+            "auto_region": bool(self.auto_region.get()),
+            "region": list(self.region),
+        }
+
+    def _schedule_save_settings(self):
+        if self._save_after_id is not None:
+            try:
+                self.root.after_cancel(self._save_after_id)
+            except Exception:
+                pass
+        def _save():
+            self._save_after_id = None
+            try:
+                self.settings = save_settings(
+                    SETTINGS_PATH, self._current_settings())
+            except Exception:
+                pass  # appearance still applies for this session
+        self._save_after_id = self.root.after(400, _save)
+
+    def _translation_font(self):
+        family, size, weight = translation_font_spec(self._current_settings())
+        # Resolve against actually-registered families (bundled on Windows;
+        # fall back gracefully elsewhere).
+        try:
+            import tkinter.font as tkfont
+            families = set(tkfont.families(self.root))
+        except Exception:
+            families = set()
+        if families and family not in families:
+            if family.startswith("Cairo"):
+                family = next((f for f in families if f.startswith("Cairo")),
+                              FONT)
+            elif family == "Tajawal Medium":
+                family, weight = "Tajawal", "bold"
+            else:
+                family = FONT
+        return (family, size, weight)
+
+    def _record_base_fonts(self):
+        """Remember every interface widget's designed font so the app
+        font-size control can scale them all proportionally."""
+        import tkinter.font as tkfont
+        self._base_fonts = []
+        def walk(widget):
+            for child in widget.winfo_children():
+                if child in (self.overlay, self.overlay_label, self.preview):
+                    continue
+                try:
+                    spec = tkfont.Font(font=child.cget("font")).actual()
+                    self._base_fonts.append(
+                        (child, spec["family"], abs(spec["size"]),
+                         spec["weight"]))
+                except Exception:
+                    pass
+                walk(child)
+        walk(self.root)
+
+    def _apply_app_font_size(self):
+        scale = self.app_font_size.get() / 11.0
+        for widget, family, size, weight in getattr(self, "_base_fonts", []):
+            try:
+                widget.config(font=(family, max(8, round(size * scale)),
+                                    weight))
+            except Exception:
+                pass
+        try:
+            self.root.option_add("*TCombobox*Listbox.font",
+                                 (FONT, self.app_font_size.get()))
+        except Exception:
+            pass
+
+    def _on_font_settings_changed(self):
+        self._apply_app_font_size()
+        self._apply_overlay_style()
+        self._schedule_save_settings()
+
+    # ---------- overlay sticker + permanent appearance test ----------
     def _build_overlay(self):
         self.overlay = tk.Toplevel(self.root)
         self.overlay.overrideredirect(True)
@@ -585,52 +725,102 @@ class App:
         self.overlay.configure(bg="black")
         self.overlay_label = tk.Label(
             self.overlay, text="", bg="black", fg="#ffe9a8",
-            font=(FONT, self.font_size.get(), "bold"),
-            wraplength=1200, justify="center", padx=18, pady=10)
+            font=self._translation_font(),
+            wraplength=1200, justify="center", padx=18, pady=10,
+            highlightbackground=ACCENT_BRIGHT, highlightthickness=1)
         self.overlay_label.pack()
         self._apply_overlay_style()
         self.overlay.withdraw()
 
     def _apply_overlay_style(self):
-        size = int(self.font_size.get())
-        self.overlay_label.config(font=(FONT, size, "bold"))
-        self.preview.config(font=(FONT, size, "bold"))
+        font = self._translation_font()
+        self.overlay_label.config(font=font)
+        self.preview.config(font=font)
         try:
             self.overlay.attributes("-alpha", max(0.4, self.opacity.get() / 100))
         except Exception:
             pass
+        # Live-update the test sticker while it is on screen, so font /
+        # size / opacity changes can be judged immediately.
+        if self._test_visible and self._overlay_visible:
+            self._position_overlay()
+            self.overlay.lift()
 
-    def _preview_overlay(self):
-        self.overlay_label.config(text=shape_arabic("هكذا ستظهر الترجمة فوق اللعبة"))
+    def _region_box_screen(self):
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x, y, w, h = self.region
+        return {"left": int(sw * x / 100), "top": int(sh * y / 100),
+                "width": max(50, int(sw * w / 100)),
+                "height": max(30, int(sh * h / 100))}
+
+    def _position_overlay(self, box=None):
+        box = box or self._region_box_screen()
+        wrap = max(320, min(1200, int(box["width"] * 0.92)))
+        self.overlay_label.config(wraplength=wrap)
         self.overlay.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
         w, h = self.overlay.winfo_reqwidth(), self.overlay.winfo_reqheight()
-        x, y, rw, rh = self.region
-        cx = int(sw * x / 100) + max(0, (int(sw * rw / 100) - w) // 2)
-        cy = int(sh * y / 100) + max(0, int(sh * rh / 100) - h)
-        self.overlay.geometry(f"+{cx}+{cy}")
-        self.overlay.deiconify()
-        self.overlay.lift()
-        self._overlay_visible = True
-        self._preview_token += 1
-        token = self._preview_token
-        def _hide_preview():
-            # Do not hide a real translation that replaced the preview.
-            if token == self._preview_token and not self.running:
-                self.overlay.withdraw()
-                self._overlay_visible = False
-        self.root.after(3000, _hide_preview)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x, y = overlay_position(box, w, h, sw, sh)
+        self.overlay.geometry(f"+{x}+{y}")
+        self.overlay.attributes("-topmost", True)
+
+    def _hide_overlay(self):
+        self._overlay_token += 1
+        self._overlay_visible = False
+        self._test_visible = False
+        self._real_shown = False
+        try:
+            self.overlay.withdraw()
+        except Exception:
+            pass
+
+    def _show_test_overlay(self, duration_ms=TEST_DURATION_MS):
+        """Permanent built-in test: realistic Arabic sticker with exactly
+        the current translation style, to verify size/shape/appearance
+        before real translation is placed over the game."""
+        try:
+            self._overlay_token += 1
+            token = self._overlay_token
+            self._real_shown = False
+            self.overlay_label.config(text=shape_arabic(TEST_TEXT))
+            self._apply_overlay_style()
+            self._position_overlay()
+            self.overlay.deiconify()
+            self.overlay.lift()
+            self._overlay_visible = True
+            self._test_visible = True
+        except Exception as exc:
+            self.set_status(f"تعذّر عرض اختبار ظهور الترجمة: {exc}")
+            self.set_diag("أعد تشغيل البرنامج، وتأكد أن اللعبة Borderless أو Windowed.")
+            return
+        family, size, _weight = self._translation_font()
+        seconds = max(1, round(duration_ms / 1000))
+        self.set_status(
+            f"تم عرض اختبار ظهور الترجمة لمدة {seconds} ثوانٍ بنفس الخط "
+            "والحجم والشفافية الحالية. إذا لم يظهر فوق اللعبة، اجعلها "
+            "في وضع Borderless أو Windowed.")
+        self.set_diag(
+            f"اختبار المظهر: الخط {family}، الحجم {size}px، "
+            f"الشفافية {self.opacity.get()}%. عدّل الإعدادات وسيتحدث الاختبار مباشرة.")
+        def _hide_test():
+            # Never hide a real translation that replaced the test.
+            if test_timer_should_hide(token, self._overlay_token,
+                                      self._real_shown):
+                self._hide_overlay()
+        self.root.after(duration_ms, _hide_test)
+
+    # Backwards-compatible alias (logo/eye/preview clicks).
+    _preview_overlay = _show_test_overlay
 
     def _bind_hotkeys(self):
         self.root.bind("<F8>", lambda e: self.toggle())
         self.root.bind("<F9>", lambda e: self.capture_once(True))
-        self.root.bind("<Escape>", lambda e: self.overlay.withdraw())
+        self.root.bind("<Escape>", lambda e: self._hide_overlay())
         try:
             import keyboard
             keyboard.add_hotkey("f8", lambda: self.root.after(0, self.toggle))
             keyboard.add_hotkey("f9", lambda: self.root.after(0, lambda: self.capture_once(True)))
-            keyboard.add_hotkey("esc", lambda: self.root.after(0, self.overlay.withdraw))
+            keyboard.add_hotkey("esc", lambda: self.root.after(0, self._hide_overlay))
         except Exception:
             pass
 
@@ -654,6 +844,7 @@ class App:
         self.region = PRESETS[self.preset_var.get()]
         for key, value in zip("xywh", self.region):
             self.sliders[key].set(value)
+        self._schedule_save_settings()
         self.set_status(f"تم اختيار المنطقة اليدوية: {self.preset_var.get()}.")
 
     def _read_sliders(self):
@@ -662,6 +853,8 @@ class App:
             self._sync_auto_switch()
         self.region = tuple(max(1, self.sliders[k].get()) if k in "wh"
                             else self.sliders[k].get() for k in "xywh")
+        if hasattr(self, "_save_after_id"):
+            self._schedule_save_settings()
 
     def _set_region(self, region, detected=False):
         self.region = tuple(region)
@@ -737,10 +930,10 @@ class App:
     def toggle(self):
         if self.running:
             self.running = False
+            self._start_generation += 1
             self._sync_running_ui()
             self.set_status("تم إيقاف الترجمة.")
-            self.overlay.withdraw()
-            self._overlay_visible = False
+            self._hide_overlay()
         else:
             if self.ocr.engine is None:
                 self.set_status("تعذّر البدء: محرك قراءة النص غير متاح في هذا الإصدار.")
@@ -753,10 +946,21 @@ class App:
             self.last_ocr_time = 0.0
             self.empty_streak = 0
             self._sync_running_ui()
-            self.set_status("جارٍ بدء الترجمة: مسح فوري لأسفل الشاشة بحثًا عن الحوار…")
-            self.set_diag("بدأ الفحص الآن.")
-            self.worker = threading.Thread(target=self._loop, daemon=True)
-            self.worker.start()
+            # Brief appearance test first, so size/shape/visibility are
+            # verified before scanning; then the worker starts (the scan
+            # itself hides the sticker so it is never OCR'd).
+            self._start_generation += 1
+            generation = self._start_generation
+            self._show_test_overlay(duration_ms=START_TEST_DURATION_MS)
+            self.set_diag("اختبار المظهر أولًا، ثم يبدأ مسح الحوار مباشرة.")
+            def _begin_scan():
+                if not self.running or generation != self._start_generation:
+                    return
+                self._hide_overlay()
+                self.set_status("جارٍ بدء الترجمة: مسح فوري لأسفل الشاشة بحثًا عن الحوار…")
+                self.worker = threading.Thread(target=self._loop, daemon=True)
+                self.worker.start()
+            self.root.after(START_TEST_DURATION_MS, _begin_scan)
 
     def _loop(self):
         import mss
@@ -801,8 +1005,7 @@ class App:
     def _scan_dialogue_region(self, sct, monitor):
         """Scan the bottom of the screen, OCR blocks, pick the dialogue
         region (biased to the bottom third). Returns (result, box)."""
-        self.root.after(0, self.overlay.withdraw)
-        self._overlay_visible = False
+        self.root.after(0, self._hide_overlay)
         time.sleep(0.06)
         scan_box = {
             "left": monitor["left"],
@@ -902,8 +1105,7 @@ class App:
         box = self._region_pixels(monitor)
         sticker_was_visible = self._overlay_visible
         if sticker_was_visible:
-            self.root.after(0, self.overlay.withdraw)
-            self._overlay_visible = False
+            self.root.after(0, self._hide_overlay)
             time.sleep(0.06)
         img = self._grab(sct, box)
         small = img.convert("L").resize((96, 24))
@@ -937,17 +1139,14 @@ class App:
         self._translate_and_show(text, box, ocr_ms=ocr_ms)
 
     def _show(self, english, arabic, total_ms, source, box):
-        self._preview_token += 1
+        # Real translation replaces any test sticker; bumping the token
+        # guarantees the test timer can never hide it.
+        self._overlay_token += 1
+        self._test_visible = False
+        self._real_shown = True
         self.overlay_label.config(text=shape_arabic(arabic))
-        self.overlay.update_idletasks()
-        w, h = self.overlay.winfo_reqwidth(), self.overlay.winfo_reqheight()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x = box["left"] + max(0, (box["width"] - w) // 2)
-        y = box["top"] + max(0, box["height"] - h)
-        x = max(0, min(x, max(0, sw - w)))
-        y = max(0, min(y, max(0, sh - h)))
-        self.overlay.geometry(f"+{x}+{y}")
-        self.overlay.attributes("-topmost", True)
+        self._apply_overlay_style()
+        self._position_overlay(box)
         self.overlay.deiconify()
         self.overlay.lift()
         self._overlay_visible = True
