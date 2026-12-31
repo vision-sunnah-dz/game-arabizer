@@ -35,6 +35,7 @@ jobs:
           pyinstaller --onefile --windowed --name Translator-dz
           --icon icon.ico
           --add-data "icon.png;."
+          --add-data "fonts;fonts"
           --collect-all rapidocr_onnxruntime
           --hidden-import arabic_reshaper
           --hidden-import bidi.algorithm
