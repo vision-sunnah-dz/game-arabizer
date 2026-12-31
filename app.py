@@ -5,6 +5,7 @@ online to Arabic (Google, free, with cache), shows Arabic as a sticker
 overlay on top of the game. Game must be Windowed/Borderless.
 """
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -42,14 +43,18 @@ def resource_path(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
-# Dark clean palette
-BG = "#0f1720"
-CARD = "#182331"
-CARD2 = "#1e2c3d"
+VERSION = "0.1.4"
+
+# Dark navy / green palette (approved v0.1.4 mockup)
+BG = "#0a111e"
+CARD = "#101c2e"
+CARD2 = "#16263c"
+BORDER = "#1f3a2e"
 TEXT = "#eef3f8"
 MUTED = "#9db2c6"
-ACCENT = "#22c55e"
-ACCENT_D = "#16a34a"
+ACCENT = "#16b364"
+ACCENT_D = "#0e8a4c"
+ACCENT_BRIGHT = "#22c55e"
 GOLD = "#f5c542"
 DANGER = "#ef4444"
 
@@ -165,8 +170,8 @@ class App:
             root.iconphoto(True, tk.PhotoImage(file=resource_path("icon.png")))
         except Exception:
             pass
-        root.geometry("500x780")
-        root.minsize(460, 640)
+        root.geometry("980x700")
+        root.minsize(900, 620)
         root.configure(bg=BG)
         root.attributes("-topmost", True)
 
@@ -205,118 +210,270 @@ class App:
                   foreground=[("readonly", TEXT)])
         style.configure("Horizontal.TScale", background=CARD, troughcolor=CARD2)
 
-    def _card(self, title):
-        frame = tk.Frame(self.root, bg=CARD, padx=14, pady=10)
-        frame.pack(fill="x", padx=14, pady=6)
-        tk.Label(frame, text=title, bg=CARD, fg=GOLD,
-                 font=("Segoe UI", 11, "bold"), anchor="e").pack(fill="x")
+    def _card(self, parent, title=None, icon=None, icon_cmd=None):
+        frame = tk.Frame(parent, bg=CARD, padx=16, pady=12,
+                         highlightbackground=BORDER, highlightthickness=1)
+        if title:
+            head = tk.Frame(frame, bg=CARD)
+            head.pack(fill="x", pady=(0, 8))
+            tk.Label(head, text=title, bg=CARD, fg=TEXT,
+                     font=("Segoe UI", 12, "bold"), anchor="e").pack(side="right")
+            if icon:
+                tk.Button(head, text=icon, command=icon_cmd, bg=CARD2, fg=ACCENT_BRIGHT,
+                          activebackground=CARD, activeforeground=ACCENT_BRIGHT,
+                          relief="flat", font=("Segoe UI", 13), padx=8, pady=2,
+                          cursor="hand2").pack(side="left")
         return frame
 
-    def _slider(self, parent, label, var, lo, hi, cmd=None):
+    def _slider(self, parent, label, var, lo, hi, cmd=None, suffix=""):
         row = tk.Frame(parent, bg=CARD)
-        row.pack(fill="x", pady=2)
-        tk.Label(row, text=label, bg=CARD, fg=MUTED, width=16, anchor="e",
-                 font=("Segoe UI", 10)).pack(side="right")
-        val = tk.Label(row, textvariable=var, bg=CARD, fg=TEXT, width=4,
-                       font=("Segoe UI", 10, "bold"))
+        row.pack(fill="x", pady=6)
+        top = tk.Frame(row, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text=label, bg=CARD, fg=TEXT, anchor="e",
+                 font=("Segoe UI", 11)).pack(side="right")
+        val = tk.Label(top, bg=CARD, fg=ACCENT_BRIGHT,
+                       font=("Segoe UI", 11, "bold"))
         val.pack(side="left")
+        def _sync(*_a):
+            val.config(text=f"{var.get()}{suffix}")
+        var.trace_add("write", _sync)
+        _sync()
         ttk.Scale(row, from_=lo, to=hi, orient="horizontal", variable=var,
-                  command=cmd).pack(side="left", fill="x", expand=True, padx=6)
+                  command=cmd).pack(fill="x", pady=(4, 0))
 
     # ---------- UI ----------
     def _build_ui(self):
+        # ---------- header ----------
         header = tk.Frame(self.root, bg=BG)
-        header.pack(fill="x", padx=14, pady=(14, 2))
-        tk.Label(header, text="🎮 Translator dz", bg=BG, fg=TEXT,
-                 font=("Segoe UI", 20, "bold")).pack(anchor="e")
-        tk.Label(header, text="ترجمة حية فوق اللعبة  •  English → العربية  •  مجاني",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="e")
-        tk.Label(header, text="اللعبة لازم تكون Windowed أو Borderless، ولازم إنترنت للجمل الجديدة.",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="e")
+        header.pack(fill="x", padx=22, pady=(18, 10))
+        # left: status pill + gear (both clickable/useful)
+        left_head = tk.Frame(header, bg=BG)
+        left_head.pack(side="left", anchor="n")
+        self.status_pill = tk.Button(
+            left_head, text="●  جاهز للترجمة", command=self.toggle,
+            bg="#0d2b1d", fg=ACCENT_BRIGHT, activebackground="#123a28",
+            activeforeground=ACCENT_BRIGHT, relief="flat",
+            highlightbackground=BORDER, highlightthickness=1,
+            font=("Segoe UI", 11, "bold"), padx=14, pady=7, cursor="hand2")
+        self.status_pill.pack(side="left", padx=(0, 10))
+        self.gear_btn = tk.Button(
+            left_head, text="⚙", command=self._toggle_advanced,
+            bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
+            relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            font=("Segoe UI", 15), padx=12, pady=3, cursor="hand2")
+        self.gear_btn.pack(side="left")
+        # right: logo + name + slogan (logo click = overlay preview)
+        right_head = tk.Frame(header, bg=BG)
+        right_head.pack(side="right")
+        try:
+            img = tk.PhotoImage(file=resource_path("icon.png"))
+            self._logo_img = img.subsample(max(1, img.width() // 92))
+            logo = tk.Label(right_head, image=self._logo_img, bg=BG, cursor="hand2")
+            logo.pack(side="right", padx=(14, 0))
+            logo.bind("<Button-1>", lambda e: self._preview_overlay())
+        except Exception:
+            self._logo_img = None
+        titles = tk.Frame(right_head, bg=BG)
+        titles.pack(side="right")
+        tk.Label(titles, text="Translator dz", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 26, "bold"), anchor="e").pack(anchor="e")
+        tk.Label(titles, text="ترجمة فورية • دقيقة • بدون تعقيد",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 11), anchor="e").pack(anchor="e")
+        tk.Label(titles, text="English → العربية  •  اللعبة Windowed أو Borderless  •  إنترنت للجمل الجديدة",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="e").pack(anchor="e", pady=(3, 0))
 
-        # Start / stop
-        actions = tk.Frame(self.root, bg=BG)
-        actions.pack(fill="x", padx=14, pady=8)
+        # ---------- two columns ----------
+        cols = tk.Frame(self.root, bg=BG)
+        cols.pack(fill="both", expand=True, padx=22, pady=4)
+        main_col = tk.Frame(cols, bg=BG)
+        main_col.pack(side="right", fill="both", expand=True, padx=(8, 0))
+        side_col = tk.Frame(cols, bg=BG, width=360)
+        side_col.pack(side="left", fill="y", padx=(0, 8))
+        side_col.pack_propagate(False)
+
+        # main column: actions
         self.start_btn = tk.Button(
-            actions, text="▶  بدء الترجمة   (F8)", command=self.toggle,
-            bg=ACCENT, fg="white", activebackground=ACCENT_D, relief="flat",
-            font=("Segoe UI", 13, "bold"), pady=10, cursor="hand2")
-        self.start_btn.pack(side="right", fill="x", expand=True, padx=(6, 0))
-        tk.Button(actions, text="ترجم الآن (F9)", command=lambda: self.capture_once(True),
-                  bg=CARD2, fg=TEXT, activebackground=CARD, relief="flat",
-                  font=("Segoe UI", 11), pady=10, cursor="hand2").pack(side="left", padx=(0, 6))
+            main_col, text="▶   ابدأ الترجمة      (F8)", command=self.toggle,
+            bg=ACCENT, fg="white", activebackground=ACCENT_D,
+            activeforeground="white", relief="flat",
+            font=("Segoe UI", 16, "bold"), pady=16, cursor="hand2")
+        self.start_btn.pack(fill="x", pady=(0, 10))
+        tk.Button(main_col, text="🌐   ترجم الآن      (F9)",
+                  command=lambda: self.capture_once(True),
+                  bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
+                  relief="flat", highlightbackground=BORDER, highlightthickness=1,
+                  font=("Segoe UI", 13, "bold"), pady=12, cursor="hand2").pack(fill="x", pady=(0, 10))
 
-        # Region
-        region_card = self._card("📍 منطقة الحوار")
-        auto_row = tk.Frame(region_card, bg=CARD)
-        auto_row.pack(fill="x", pady=(2, 4))
-        tk.Checkbutton(
-            auto_row, text="🤖 تعرّف تلقائي على موضع الحوار (يفضّل الأسفل)",
-            variable=self.auto_region, command=self._toggle_auto,
-            bg=CARD, fg=TEXT, activebackground=CARD, activeforeground=TEXT,
-            selectcolor=CARD2, font=("Segoe UI", 11, "bold"),
-            anchor="e", cursor="hand2").pack(side="right")
-        tk.Button(auto_row, text="🔍 إعادة المسح", command=self._rescan_now,
-                  bg=CARD2, fg=TEXT, activebackground=CARD, relief="flat",
-                  font=("Segoe UI", 10), pady=4, padx=10,
-                  cursor="hand2").pack(side="left")
+        # auto-detect card (target icon + switch both toggle)
+        auto_card = self._card(main_col)
+        auto_card.pack(fill="x", pady=(0, 10))
+        auto_row = tk.Frame(auto_card, bg=CARD)
+        auto_row.pack(fill="x")
+        self.target_btn = tk.Button(
+            auto_row, text="◎", command=self._flip_auto,
+            bg="#0d2b1d", fg=ACCENT_BRIGHT, activebackground="#123a28",
+            activeforeground=ACCENT_BRIGHT, relief="flat",
+            font=("Segoe UI", 20, "bold"), padx=14, pady=8, cursor="hand2")
+        self.target_btn.pack(side="right", padx=(12, 0))
+        auto_texts = tk.Frame(auto_card, bg=CARD)
+        auto_texts.pack(side="right", fill="x", expand=True)
+        tk.Label(auto_texts, text="التعرّف التلقائي على بلاصة الحوار", bg=CARD, fg=TEXT,
+                 font=("Segoe UI", 12, "bold"), anchor="e").pack(fill="x")
+        tk.Label(auto_texts, text="اكتشاف تلقائي لمنطقة النص في نافذة اللعبة (يفضّل الأسفل)",
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 10), anchor="e",
+                 wraplength=330, justify="right").pack(fill="x")
+        self.auto_switch = tk.Button(
+            auto_row, text="●━━", command=self._flip_auto,
+            bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD,
+            activeforeground=ACCENT_BRIGHT, relief="flat",
+            font=("Segoe UI", 16, "bold"), cursor="hand2")
+        self.auto_switch.pack(side="left")
+
+        tk.Button(main_col, text="↻   إعادة البحث عن بلاصة الترجمة",
+                  command=self._rescan_now,
+                  bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
+                  relief="flat", highlightbackground=BORDER, highlightthickness=1,
+                  font=("Segoe UI", 12), pady=11, cursor="hand2").pack(fill="x", pady=(0, 10))
+
+        # status / last english
+        status_card = self._card(main_col)
+        status_card.pack(fill="both", expand=True)
+        self.status = tk.Label(status_card, text="", bg=CARD, fg=TEXT,
+                               wraplength=470, justify="right", anchor="e",
+                               font=("Segoe UI", 11))
+        self.status.pack(fill="x", pady=2)
+        self.last_en = tk.Label(status_card, text="", bg=CARD, fg=MUTED,
+                                wraplength=470, justify="left", anchor="w",
+                                font=("Segoe UI", 10))
+        self.last_en.pack(fill="x", pady=2)
+
+        # settings column: sliders + live preview (eye = overlay preview)
+        settings = self._card(side_col, "إعدادات الترجمة", icon="👁",
+                              icon_cmd=self._preview_overlay)
+        settings.pack(fill="both", expand=True)
+        self._slider(settings, "حجم خط الترجمة", self.font_size, 14, 40,
+                     cmd=lambda _v: self._apply_overlay_style(), suffix=" px")
+        self._slider(settings, "شفافية الملصق", self.opacity, 40, 100,
+                     cmd=lambda _v: self._apply_overlay_style(), suffix="%")
+        self.preview = tk.Label(
+            settings, text=shape_arabic("هذا مثال على ترجمة النص داخل اللعبة"),
+            bg="#0d2b1d", fg="#ffe9a8", font=("Segoe UI", 22, "bold"),
+            padx=14, pady=12, wraplength=300, justify="center", cursor="hand2")
+        self.preview.pack(fill="x", pady=(12, 8))
+        self.preview.bind("<Button-1>", lambda e: self._preview_overlay())
+        tk.Button(settings, text="👁  إظهار المعاينة فوق الشاشة",
+                  command=self._preview_overlay, bg=CARD2, fg=TEXT,
+                  activebackground=CARD, activeforeground=TEXT, relief="flat",
+                  font=("Segoe UI", 11), pady=8, cursor="hand2").pack(fill="x")
+
+        # ---------- advanced manual region (gear toggles) ----------
+        self.advanced = self._card(self.root, "⚙  إعدادات متقدمة — منطقة الحوار اليدوية")
         self.detected_label = tk.Label(
-            region_card, text="المنطقة المكتشفة: لم تُمسح بعد — شغّل الترجمة أو اضغط إعادة المسح.",
-            bg=CARD, fg=GOLD, wraplength=430, justify="right", anchor="e",
+            self.advanced,
+            text="المنطقة المكتشفة: لم تُمسح بعد — شغّل الترجمة أو اضغط إعادة البحث.",
+            bg=CARD, fg=GOLD, wraplength=900, justify="right", anchor="e",
             font=("Segoe UI", 10))
         self.detected_label.pack(fill="x", pady=(0, 4))
         self.preset_var = tk.StringVar(value="حوار سفلي (افتراضي)")
-        combo = ttk.Combobox(region_card, textvariable=self.preset_var,
+        combo = ttk.Combobox(self.advanced, textvariable=self.preset_var,
                              values=list(PRESETS.keys()), state="readonly",
                              font=("Segoe UI", 11))
         combo.pack(fill="x", pady=6)
         combo.bind("<<ComboboxSelected>>", self._apply_preset)
         self.sliders = {}
-        for key, label, default in [("x", "من اليسار %", self.region[0]),
-                                    ("y", "من الأعلى %", self.region[1]),
-                                    ("w", "العرض %", self.region[2]),
-                                    ("h", "الارتفاع %", self.region[3])]:
+        grid = tk.Frame(self.advanced, bg=CARD)
+        grid.pack(fill="x")
+        cells = [tk.Frame(grid, bg=CARD) for _ in range(2)]
+        cells[0].pack(side="right", fill="x", expand=True, padx=(8, 0))
+        cells[1].pack(side="left", fill="x", expand=True, padx=(0, 8))
+        for i, (key, label, default) in enumerate(
+                [("x", "من اليسار", self.region[0]),
+                 ("y", "من الأعلى", self.region[1]),
+                 ("w", "العرض", self.region[2]),
+                 ("h", "الارتفاع", self.region[3])]):
             var = tk.IntVar(value=default)
             self.sliders[key] = var
-            self._slider(region_card, label, var, 0, 100,
-                         cmd=lambda _v: self._read_sliders())
+            self._slider(cells[i % 2], label, var, 0, 100,
+                         cmd=lambda _v: self._read_sliders(), suffix="%")
+        self._advanced_open = False
 
-        # Overlay settings + preview
-        overlay_card = self._card("🖼️ شكل الترجمة فوق اللعبة")
-        self._slider(overlay_card, "حجم الخط", self.font_size, 14, 40,
-                     cmd=lambda _v: self._apply_overlay_style())
-        self._slider(overlay_card, "الشفافية %", self.opacity, 40, 100,
-                     cmd=lambda _v: self._apply_overlay_style())
-        tk.Label(overlay_card, text="معاينة:", bg=CARD, fg=MUTED,
-                 font=("Segoe UI", 9), anchor="e").pack(fill="x", pady=(6, 2))
-        self.preview = tk.Label(
-            overlay_card, text=shape_arabic("هكذا تظهر الترجمة فوق اللعبة"),
-            bg="black", fg="#ffe9a8", font=("Segoe UI", 22, "bold"),
-            padx=14, pady=8, wraplength=420, justify="center")
-        self.preview.pack(fill="x")
-        tk.Button(overlay_card, text="إظهار المعاينة فوق الشاشة",
-                  command=self._preview_overlay, bg=CARD2, fg=TEXT,
-                  activebackground=CARD, relief="flat", font=("Segoe UI", 10),
-                  pady=6, cursor="hand2").pack(fill="x", pady=(8, 0))
-
-        # Stats
-        stats = self._card("📊 الحالة والإحصائيات")
-        self.status = tk.Label(stats, text="", bg=CARD, fg=TEXT, wraplength=430,
-                               justify="right", anchor="e", font=("Segoe UI", 10))
-        self.status.pack(fill="x", pady=2)
-        self.latency = tk.Label(stats, text="زمن الترجمة: —", bg=CARD, fg=GOLD,
-                                font=("Segoe UI", 12, "bold"), anchor="e")
-        self.latency.pack(fill="x", pady=2)
-        self.cache_stats = tk.Label(stats, text="", bg=CARD, fg=MUTED,
+        # ---------- footer stats ----------
+        footer = tk.Frame(self.root, bg=BG)
+        self.footer = footer
+        footer.pack(fill="x", padx=22, pady=(8, 14))
+        tk.Label(footer, text=f"الإصدار {VERSION}  •  dz", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10)).pack(side="left")
+        tk.Label(footer, text="Esc إخفاء الملصق",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=18)
+        # cache stats (list icon opens cache folder)
+        cache_box = tk.Frame(footer, bg=BG)
+        cache_box.pack(side="right", padx=(18, 0))
+        tk.Button(cache_box, text="☰", command=self._open_cache_folder,
+                  bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD2,
+                  activeforeground=ACCENT_BRIGHT, relief="flat",
+                  highlightbackground=BORDER, highlightthickness=1,
+                  font=("Segoe UI", 14), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
+        self.cache_stats = tk.Label(cache_box, text="", bg=BG, fg=MUTED,
                                     font=("Segoe UI", 10), anchor="e", justify="right")
-        self.cache_stats.pack(fill="x", pady=2)
-        self.last_en = tk.Label(stats, text="", bg=CARD, fg=MUTED, wraplength=430,
-                                justify="left", anchor="w", font=("Segoe UI", 9))
-        self.last_en.pack(fill="x", pady=2)
+        self.cache_stats.pack(side="right")
+        # latency (clock icon refreshes stats)
+        lat_box = tk.Frame(footer, bg=BG)
+        lat_box.pack(side="right")
+        tk.Button(lat_box, text="🕐", command=self._refresh_stats,
+                  bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD2,
+                  activeforeground=ACCENT_BRIGHT, relief="flat",
+                  highlightbackground=BORDER, highlightthickness=1,
+                  font=("Segoe UI", 13), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
+        self.latency = tk.Label(lat_box, text="زمن الترجمة: —", bg=BG, fg=TEXT,
+                                font=("Segoe UI", 12, "bold"), anchor="e")
+        self.latency.pack(side="right")
+        self._sync_auto_switch()
 
-        tk.Label(self.root,
-                 text="F8 بدء/إيقاف  •  F9 ترجمة فورية  •  Esc إخفاء الملصق",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(pady=6)
+    # ---------- UI helpers ----------
+    def _flip_auto(self):
+        self.auto_region.set(not self.auto_region.get())
+        self._sync_auto_switch()
+        self._toggle_auto()
+
+    def _sync_auto_switch(self):
+        on = self.auto_region.get()
+        if hasattr(self, "auto_switch"):
+            self.auto_switch.config(text="━━●" if on else "●━━",
+                                    fg=ACCENT_BRIGHT if on else MUTED)
+            self.target_btn.config(fg=ACCENT_BRIGHT if on else MUTED)
+
+    def _toggle_advanced(self):
+        if self._advanced_open:
+            self.advanced.pack_forget()
+            self._advanced_open = False
+            self.root.geometry("980x700")
+        else:
+            self.advanced.pack(fill="x", padx=22, pady=6,
+                               before=self.footer)
+            self._advanced_open = True
+            self.root.geometry("980x960")
+
+    def _open_cache_folder(self):
+        folder = os.path.dirname(CACHE_PATH) or "."
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(folder)  # noqa: S606 - user-clicked, own folder
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+            self.set_status("فتحنا مجلد الذاكرة (cache.json).")
+        except Exception:
+            self.set_status(f"مجلد الذاكرة: {folder}")
+
+    def _sync_running_ui(self):
+        if self.running:
+            self.start_btn.config(text="⏸   إيقاف الترجمة      (F8)", bg=DANGER)
+            self.status_pill.config(text="●  الترجمة خدامة", fg="#fca5a5")
+        else:
+            self.start_btn.config(text="▶   ابدأ الترجمة      (F8)", bg=ACCENT)
+            self.status_pill.config(text="●  جاهز للترجمة", fg=ACCENT_BRIGHT)
 
     def _build_overlay(self):
         self.overlay = tk.Toplevel(self.root)
@@ -381,6 +538,7 @@ class App:
 
     def _apply_preset(self, _event=None):
         self.auto_region.set(False)
+        self._sync_auto_switch()
         self.region = PRESETS[self.preset_var.get()]
         for key, value in zip("xywh", self.region):
             self.sliders[key].set(value)
@@ -388,6 +546,7 @@ class App:
     def _read_sliders(self):
         if self.auto_region.get():
             self.auto_region.set(False)
+            self._sync_auto_switch()
         self.region = tuple(max(1, self.sliders[k].get()) if k in "wh"
                             else self.sliders[k].get() for k in "xywh")
 
@@ -398,6 +557,7 @@ class App:
         # Slider callbacks may have flipped auto off; restore if detection.
         if detected:
             self.auto_region.set(True)
+            self._sync_auto_switch()
             self.detected_region = self.region
             x, y, w, h = self.region
             self.detected_label.config(
@@ -446,7 +606,7 @@ class App:
     def toggle(self):
         if self.running:
             self.running = False
-            self.start_btn.config(text="▶  بدء الترجمة   (F8)", bg=ACCENT)
+            self._sync_running_ui()
             self.set_status("توقفت الترجمة.")
             self.overlay.withdraw()
         else:
@@ -457,7 +617,7 @@ class App:
             self.last_frame = None
             self.last_scan = 0.0
             self.empty_streak = 0
-            self.start_btn.config(text="⏸  إيقاف الترجمة   (F8)", bg=DANGER)
+            self._sync_running_ui()
             self.set_status("الترجمة خدامة… نراقب منطقة الحوار.")
             self.worker = threading.Thread(target=self._loop, daemon=True)
             self.worker.start()
@@ -594,9 +754,8 @@ class App:
         total = self.translator.hits + self.translator.misses
         rate = f"{round(100 * self.translator.hits / total)}%" if total else "—"
         self.cache_stats.config(
-            text=f"الترجمات المخزنة: {len(self.cache)} جملة  •  "
-                 f"من الذاكرة: {self.translator.hits}  •  "
-                 f"من الإنترنت: {self.translator.misses}  •  نسبة الذاكرة: {rate}")
+            text=f"المخزنة: {len(self.cache)} جملة  •  ذاكرة: {self.translator.hits}  •  "
+                 f"إنترنت: {self.translator.misses}  •  النسبة: {rate}")
 
     def set_status(self, msg):
         self.status.config(text=msg)
