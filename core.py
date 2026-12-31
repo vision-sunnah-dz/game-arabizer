@@ -238,3 +238,53 @@ def choose_dialogue_region(blocks, screen_w, screen_h, previous=None,
     if previous is not None and region_iou(previous, best["region"]) > 0.3:
         best["region"] = smooth_region(previous, best["region"])
     return best
+
+
+# ---------- OCR text filtering / fallback decision ----------
+
+def is_meaningful_text(text: str) -> bool:
+    """True if OCR output looks like translatable English, not noise."""
+    t = normalize_text(text)
+    if len(t) < 3:
+        return False
+    letters = sum(c.isalpha() for c in t)
+    if letters < 3:
+        return False
+    return block_text_quality(text) >= 0.25
+
+
+def clean_ocr_blocks(blocks, min_confidence: float = 0.30):
+    """Drop low-confidence / noise blocks, keep reading order."""
+    kept = []
+    for b in blocks or []:
+        text = (b.get("text") or "").strip()
+        conf = b.get("confidence")
+        conf = 0.75 if conf is None else float(conf)
+        if conf < min_confidence or not is_meaningful_text(text):
+            continue
+        kept.append(b)
+    kept.sort(key=lambda b: (b.get("y", 0), b.get("x", 0)))
+    return kept
+
+
+def blocks_to_text(blocks) -> str:
+    return " ".join((b.get("text") or "").strip()
+                    for b in clean_ocr_blocks(blocks)).strip()
+
+
+def fallback_decision(auto_result, fallback_text: str) -> dict:
+    """Decide what to translate after an auto scan.
+
+    If auto-detection found dialogue, translate it. If it found nothing,
+    translate whatever the fallback bottom region contains instead of
+    doing nothing. Only report 'none' when both are empty.
+    """
+    auto_text = (auto_result or {}).get("text", "") if auto_result else ""
+    if auto_result and auto_result.get("source") == "auto" \
+            and is_meaningful_text(auto_text):
+        return {"action": "translate", "text": auto_text.strip(),
+                "source": "auto"}
+    if is_meaningful_text(fallback_text or ""):
+        return {"action": "translate", "text": fallback_text.strip(),
+                "source": "fallback"}
+    return {"action": "none", "text": "", "source": "none"}

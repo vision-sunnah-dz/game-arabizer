@@ -12,8 +12,9 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from core import (SCAN_TOP_PCT, TranslationCache, choose_dialogue_region,
-                  frame_changed, normalize_text, text_is_new)
+from core import (SCAN_TOP_PCT, TranslationCache, blocks_to_text,
+                  choose_dialogue_region, fallback_decision, frame_changed,
+                  is_meaningful_text, normalize_text, text_is_new)
 
 
 def app_dir() -> str:
@@ -43,7 +44,58 @@ def resource_path(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
+
+# Professional Arabic fonts bundled with the program (Tajawal + Cairo,
+# OFL-licensed; see fonts/*-OFL.txt). Registered privately on Windows so
+# nothing is installed system-wide; falls back to Segoe UI if unavailable.
+FONT = "Tajawal"
+FONT_TITLE = "Cairo ExtraBold"
+_FONT_FILES = ("Tajawal-Regular.ttf", "Tajawal-Medium.ttf",
+               "Tajawal-Bold.ttf", "Cairo-ExtraBold.ttf")
+
+
+def register_bundled_fonts(root=None):
+    """Register bundled fonts; return (ui_family, title_family)."""
+    global FONT, FONT_TITLE
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            FR_PRIVATE = 0x10
+            for name in _FONT_FILES:
+                path = resource_path(os.path.join("fonts", name))
+                if os.path.exists(path):
+                    ctypes.windll.gdi32.AddFontResourceExW(path, FR_PRIVATE, 0)
+        except Exception:
+            pass
+    try:
+        import tkinter.font as tkfont
+        families = set(tkfont.families(root)) if root is not None else set()
+    except Exception:
+        families = set()
+    if families and "Tajawal" not in families:
+        FONT = FONT
+    if families and not any(f.startswith("Cairo") for f in families):
+        FONT_TITLE = FONT
+    elif families:
+        FONT_TITLE = next(f for f in families if f.startswith("Cairo"))
+    return FONT, FONT_TITLE
+
+
+def enable_dpi_awareness():
+    """Match mss physical pixels with Tk coordinates on scaled displays
+    (125%/150%), otherwise the overlay lands in the wrong place."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor aware
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 # Dark navy / green palette (approved v0.1.4 mockup)
 BG = "#0a111e"
@@ -79,24 +131,62 @@ def shape_arabic(text: str) -> str:
 class OcrEngine:
     def __init__(self):
         self.engine = None
-        self.name = "غير متوفر"
+        self.name = "غير متاح"
+        self.error = ""
         try:
             from rapidocr_onnxruntime import RapidOCR
             self.engine = RapidOCR()
             self.name = "RapidOCR"
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            self.error = f"RapidOCR: {exc}"
         try:
             import pytesseract  # noqa: F401
             self.engine = "tesseract"
             self.name = "Tesseract"
-        except Exception:
+        except Exception as exc:
             self.engine = None
+            self.error = (self.error + f" | Tesseract: {exc}").strip(" |")
+
+    @staticmethod
+    def _preprocess(pil_image):
+        """Upscale small dialogue strips and boost contrast/sharpness so
+        small white subtitles OCR reliably. Returns (image, scale)."""
+        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+        img = pil_image.convert("RGB")
+        scale = 1.0
+        if img.height < 320:
+            scale = 2.0
+            img = img.resize((int(img.width * scale), int(img.height * scale)),
+                             Image.LANCZOS)
+        elif img.width > 2200:
+            scale = 2200 / img.width
+            img = img.resize((2200, int(img.height * scale)), Image.LANCZOS)
+        img = ImageOps.autocontrast(img, cutoff=1)
+        img = ImageEnhance.Sharpness(img).enhance(1.6)
+        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=80))
+        return img, scale
 
     def read_blocks(self, pil_image):
         """OCR blocks with positions: dicts x/y/w/h/text/confidence (pixels
-        inside pil_image). Empty list if engine unavailable."""
+        inside pil_image). Empty list if engine unavailable.
+        Tries a preprocessed copy first, then the original image."""
+        if self.engine is None:
+            return []
+        try:
+            processed, scale = self._preprocess(pil_image)
+        except Exception:
+            processed, scale = pil_image, 1.0
+        blocks = self._read_blocks_raw(processed)
+        if blocks:
+            if scale != 1.0:
+                for b in blocks:
+                    b["x"] /= scale; b["y"] /= scale
+                    b["w"] /= scale; b["h"] /= scale
+            return blocks
+        return self._read_blocks_raw(pil_image)
+
+    def _read_blocks_raw(self, pil_image):
         if self.engine is None:
             return []
         if self.engine == "tesseract":
@@ -135,7 +225,7 @@ class OcrEngine:
         return blocks
 
     def read(self, pil_image) -> str:
-        return " ".join(b["text"] for b in self.read_blocks(pil_image)).strip()
+        return blocks_to_text(self.read_blocks(pil_image))
 
 
 class Translator:
@@ -189,13 +279,22 @@ class App:
         self.empty_streak = 0
         self.font_size = tk.IntVar(value=22)
         self.opacity = tk.IntVar(value=88)
+        self.last_ocr_time = 0.0
+        self._preview_token = 0
+        self._overlay_visible = False
+        register_bundled_fonts(root)
 
         self._style()
         self._build_ui()
         self._build_overlay()
         self._bind_hotkeys()
         self._refresh_stats()
-        self.set_status(f"جاهز. محرك القراءة: {self.ocr.name}")
+        if self.ocr.engine is None:
+            self.set_status("تنبيه: محرك قراءة النص غير متاح، لن تعمل الترجمة.")
+            self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
+        else:
+            self.set_status("جاهز. اضغط «بدء الترجمة» أو F8، واجعل اللعبة في وضع Borderless أو Windowed.")
+            self.set_diag("لم يبدأ الفحص بعد.")
 
     # ---------- styling ----------
     def _style(self):
@@ -217,11 +316,11 @@ class App:
             head = tk.Frame(frame, bg=CARD)
             head.pack(fill="x", pady=(0, 8))
             tk.Label(head, text=title, bg=CARD, fg=TEXT,
-                     font=("Segoe UI", 12, "bold"), anchor="e").pack(side="right")
+                     font=(FONT, 12, "bold"), anchor="e").pack(side="right")
             if icon:
                 tk.Button(head, text=icon, command=icon_cmd, bg=CARD2, fg=ACCENT_BRIGHT,
                           activebackground=CARD, activeforeground=ACCENT_BRIGHT,
-                          relief="flat", font=("Segoe UI", 13), padx=8, pady=2,
+                          relief="flat", font=(FONT, 13), padx=8, pady=2,
                           cursor="hand2").pack(side="left")
         return frame
 
@@ -231,9 +330,9 @@ class App:
         top = tk.Frame(row, bg=CARD)
         top.pack(fill="x")
         tk.Label(top, text=label, bg=CARD, fg=TEXT, anchor="e",
-                 font=("Segoe UI", 11)).pack(side="right")
+                 font=(FONT, 11)).pack(side="right")
         val = tk.Label(top, bg=CARD, fg=ACCENT_BRIGHT,
-                       font=("Segoe UI", 11, "bold"))
+                       font=(FONT, 11, "bold"))
         val.pack(side="left")
         def _sync(*_a):
             val.config(text=f"{var.get()}{suffix}")
@@ -255,13 +354,13 @@ class App:
             bg="#0d2b1d", fg=ACCENT_BRIGHT, activebackground="#123a28",
             activeforeground=ACCENT_BRIGHT, relief="flat",
             highlightbackground=BORDER, highlightthickness=1,
-            font=("Segoe UI", 11, "bold"), padx=14, pady=7, cursor="hand2")
+            font=(FONT, 11, "bold"), padx=14, pady=7, cursor="hand2")
         self.status_pill.pack(side="left", padx=(0, 10))
         self.gear_btn = tk.Button(
             left_head, text="⚙", command=self._toggle_advanced,
             bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
             relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            font=("Segoe UI", 15), padx=12, pady=3, cursor="hand2")
+            font=(FONT, 15), padx=12, pady=3, cursor="hand2")
         self.gear_btn.pack(side="left")
         # right: logo + name + slogan (logo click = overlay preview)
         right_head = tk.Frame(header, bg=BG)
@@ -277,11 +376,11 @@ class App:
         titles = tk.Frame(right_head, bg=BG)
         titles.pack(side="right")
         tk.Label(titles, text="Translator dz", bg=BG, fg=TEXT,
-                 font=("Segoe UI", 26, "bold"), anchor="e").pack(anchor="e")
+                 font=(FONT_TITLE, 26, "bold"), anchor="e").pack(anchor="e")
         tk.Label(titles, text="ترجمة فورية • دقيقة • بدون تعقيد",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 11), anchor="e").pack(anchor="e")
+                 bg=BG, fg=MUTED, font=(FONT, 11), anchor="e").pack(anchor="e")
         tk.Label(titles, text="English → العربية  •  اللعبة Windowed أو Borderless  •  إنترنت للجمل الجديدة",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="e").pack(anchor="e", pady=(3, 0))
+                 bg=BG, fg=MUTED, font=(FONT, 9), anchor="e").pack(anchor="e", pady=(3, 0))
 
         # ---------- two columns ----------
         cols = tk.Frame(self.root, bg=BG)
@@ -297,13 +396,13 @@ class App:
             main_col, text="▶   ابدأ الترجمة      (F8)", command=self.toggle,
             bg=ACCENT, fg="white", activebackground=ACCENT_D,
             activeforeground="white", relief="flat",
-            font=("Segoe UI", 16, "bold"), pady=16, cursor="hand2")
+            font=(FONT, 16, "bold"), pady=16, cursor="hand2")
         self.start_btn.pack(fill="x", pady=(0, 10))
         tk.Button(main_col, text="🌐   ترجم الآن      (F9)",
                   command=lambda: self.capture_once(True),
                   bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
                   relief="flat", highlightbackground=BORDER, highlightthickness=1,
-                  font=("Segoe UI", 13, "bold"), pady=12, cursor="hand2").pack(fill="x", pady=(0, 10))
+                  font=(FONT, 13, "bold"), pady=12, cursor="hand2").pack(fill="x", pady=(0, 10))
 
         # auto-detect card (target icon + switch both toggle)
         auto_card = self._card(main_col)
@@ -314,39 +413,43 @@ class App:
             auto_row, text="◎", command=self._flip_auto,
             bg="#0d2b1d", fg=ACCENT_BRIGHT, activebackground="#123a28",
             activeforeground=ACCENT_BRIGHT, relief="flat",
-            font=("Segoe UI", 20, "bold"), padx=14, pady=8, cursor="hand2")
+            font=(FONT, 20, "bold"), padx=14, pady=8, cursor="hand2")
         self.target_btn.pack(side="right", padx=(12, 0))
         auto_texts = tk.Frame(auto_card, bg=CARD)
         auto_texts.pack(side="right", fill="x", expand=True)
-        tk.Label(auto_texts, text="التعرّف التلقائي على بلاصة الحوار", bg=CARD, fg=TEXT,
-                 font=("Segoe UI", 12, "bold"), anchor="e").pack(fill="x")
+        tk.Label(auto_texts, text="التعرّف التلقائي على موضع الحوار", bg=CARD, fg=TEXT,
+                 font=(FONT, 12, "bold"), anchor="e").pack(fill="x")
         tk.Label(auto_texts, text="اكتشاف تلقائي لمنطقة النص في نافذة اللعبة (يفضّل الأسفل)",
-                 bg=CARD, fg=MUTED, font=("Segoe UI", 10), anchor="e",
+                 bg=CARD, fg=MUTED, font=(FONT, 10), anchor="e",
                  wraplength=330, justify="right").pack(fill="x")
         self.auto_switch = tk.Button(
             auto_row, text="●━━", command=self._flip_auto,
             bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD,
             activeforeground=ACCENT_BRIGHT, relief="flat",
-            font=("Segoe UI", 16, "bold"), cursor="hand2")
+            font=(FONT, 16, "bold"), cursor="hand2")
         self.auto_switch.pack(side="left")
 
-        tk.Button(main_col, text="↻   إعادة البحث عن بلاصة الترجمة",
+        tk.Button(main_col, text="↻   إعادة البحث عن موضع الحوار",
                   command=self._rescan_now,
                   bg=CARD, fg=TEXT, activebackground=CARD2, activeforeground=TEXT,
                   relief="flat", highlightbackground=BORDER, highlightthickness=1,
-                  font=("Segoe UI", 12), pady=11, cursor="hand2").pack(fill="x", pady=(0, 10))
+                  font=(FONT, 12), pady=11, cursor="hand2").pack(fill="x", pady=(0, 10))
 
         # status / last english
         status_card = self._card(main_col)
         status_card.pack(fill="both", expand=True)
         self.status = tk.Label(status_card, text="", bg=CARD, fg=TEXT,
                                wraplength=470, justify="right", anchor="e",
-                               font=("Segoe UI", 11))
+                               font=(FONT, 11))
         self.status.pack(fill="x", pady=2)
         self.last_en = tk.Label(status_card, text="", bg=CARD, fg=MUTED,
                                 wraplength=470, justify="left", anchor="w",
-                                font=("Segoe UI", 10))
+                                font=(FONT, 10))
         self.last_en.pack(fill="x", pady=2)
+        self.diag = tk.Label(status_card, text="", bg=CARD, fg=GOLD,
+                             wraplength=470, justify="right", anchor="e",
+                             font=(FONT, 9))
+        self.diag.pack(fill="x", pady=(6, 2))
 
         # settings column: sliders + live preview (eye = overlay preview)
         settings = self._card(side_col, "إعدادات الترجمة", icon="👁",
@@ -358,14 +461,14 @@ class App:
                      cmd=lambda _v: self._apply_overlay_style(), suffix="%")
         self.preview = tk.Label(
             settings, text=shape_arabic("هذا مثال على ترجمة النص داخل اللعبة"),
-            bg="#0d2b1d", fg="#ffe9a8", font=("Segoe UI", 22, "bold"),
+            bg="#0d2b1d", fg="#ffe9a8", font=(FONT, 22, "bold"),
             padx=14, pady=12, wraplength=300, justify="center", cursor="hand2")
         self.preview.pack(fill="x", pady=(12, 8))
         self.preview.bind("<Button-1>", lambda e: self._preview_overlay())
         tk.Button(settings, text="👁  إظهار المعاينة فوق الشاشة",
                   command=self._preview_overlay, bg=CARD2, fg=TEXT,
                   activebackground=CARD, activeforeground=TEXT, relief="flat",
-                  font=("Segoe UI", 11), pady=8, cursor="hand2").pack(fill="x")
+                  font=(FONT, 11), pady=8, cursor="hand2").pack(fill="x")
 
         # ---------- advanced manual region (gear toggles) ----------
         self.advanced = self._card(self.root, "⚙  إعدادات متقدمة — منطقة الحوار اليدوية")
@@ -373,12 +476,12 @@ class App:
             self.advanced,
             text="المنطقة المكتشفة: لم تُمسح بعد — شغّل الترجمة أو اضغط إعادة البحث.",
             bg=CARD, fg=GOLD, wraplength=900, justify="right", anchor="e",
-            font=("Segoe UI", 10))
+            font=(FONT, 10))
         self.detected_label.pack(fill="x", pady=(0, 4))
         self.preset_var = tk.StringVar(value="حوار سفلي (افتراضي)")
         combo = ttk.Combobox(self.advanced, textvariable=self.preset_var,
                              values=list(PRESETS.keys()), state="readonly",
-                             font=("Segoe UI", 11))
+                             font=(FONT, 11))
         combo.pack(fill="x", pady=6)
         combo.bind("<<ComboboxSelected>>", self._apply_preset)
         self.sliders = {}
@@ -403,9 +506,9 @@ class App:
         self.footer = footer
         footer.pack(fill="x", padx=22, pady=(8, 14))
         tk.Label(footer, text=f"الإصدار {VERSION}  •  dz", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 10)).pack(side="left")
+                 font=(FONT, 10)).pack(side="left")
         tk.Label(footer, text="Esc إخفاء الملصق",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=18)
+                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=18)
         # cache stats (list icon opens cache folder)
         cache_box = tk.Frame(footer, bg=BG)
         cache_box.pack(side="right", padx=(18, 0))
@@ -413,9 +516,9 @@ class App:
                   bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD2,
                   activeforeground=ACCENT_BRIGHT, relief="flat",
                   highlightbackground=BORDER, highlightthickness=1,
-                  font=("Segoe UI", 14), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
+                  font=(FONT, 14), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
         self.cache_stats = tk.Label(cache_box, text="", bg=BG, fg=MUTED,
-                                    font=("Segoe UI", 10), anchor="e", justify="right")
+                                    font=(FONT, 10), anchor="e", justify="right")
         self.cache_stats.pack(side="right")
         # latency (clock icon refreshes stats)
         lat_box = tk.Frame(footer, bg=BG)
@@ -424,9 +527,9 @@ class App:
                   bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD2,
                   activeforeground=ACCENT_BRIGHT, relief="flat",
                   highlightbackground=BORDER, highlightthickness=1,
-                  font=("Segoe UI", 13), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
+                  font=(FONT, 13), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(8, 0))
         self.latency = tk.Label(lat_box, text="زمن الترجمة: —", bg=BG, fg=TEXT,
-                                font=("Segoe UI", 12, "bold"), anchor="e")
+                                font=(FONT, 12, "bold"), anchor="e")
         self.latency.pack(side="right")
         self._sync_auto_switch()
 
@@ -463,14 +566,14 @@ class App:
                 subprocess.Popen(["open", folder])
             else:
                 subprocess.Popen(["xdg-open", folder])
-            self.set_status("فتحنا مجلد الذاكرة (cache.json).")
+            self.set_status("تم فتح مجلد الذاكرة المؤقتة (cache.json).")
         except Exception:
-            self.set_status(f"مجلد الذاكرة: {folder}")
+            self.set_status(f"مجلد الذاكرة المؤقتة: {folder}")
 
     def _sync_running_ui(self):
         if self.running:
             self.start_btn.config(text="⏸   إيقاف الترجمة      (F8)", bg=DANGER)
-            self.status_pill.config(text="●  الترجمة خدامة", fg="#fca5a5")
+            self.status_pill.config(text="●  الترجمة تعمل", fg="#fca5a5")
         else:
             self.start_btn.config(text="▶   ابدأ الترجمة      (F8)", bg=ACCENT)
             self.status_pill.config(text="●  جاهز للترجمة", fg=ACCENT_BRIGHT)
@@ -482,7 +585,7 @@ class App:
         self.overlay.configure(bg="black")
         self.overlay_label = tk.Label(
             self.overlay, text="", bg="black", fg="#ffe9a8",
-            font=("Segoe UI", self.font_size.get(), "bold"),
+            font=(FONT, self.font_size.get(), "bold"),
             wraplength=1200, justify="center", padx=18, pady=10)
         self.overlay_label.pack()
         self._apply_overlay_style()
@@ -490,15 +593,15 @@ class App:
 
     def _apply_overlay_style(self):
         size = int(self.font_size.get())
-        self.overlay_label.config(font=("Segoe UI", size, "bold"))
-        self.preview.config(font=("Segoe UI", size, "bold"))
+        self.overlay_label.config(font=(FONT, size, "bold"))
+        self.preview.config(font=(FONT, size, "bold"))
         try:
             self.overlay.attributes("-alpha", max(0.4, self.opacity.get() / 100))
         except Exception:
             pass
 
     def _preview_overlay(self):
-        self.overlay_label.config(text=shape_arabic("هكذا تظهر الترجمة فوق اللعبة"))
+        self.overlay_label.config(text=shape_arabic("هكذا ستظهر الترجمة فوق اللعبة"))
         self.overlay.update_idletasks()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
@@ -509,7 +612,15 @@ class App:
         self.overlay.geometry(f"+{cx}+{cy}")
         self.overlay.deiconify()
         self.overlay.lift()
-        self.root.after(3000, self.overlay.withdraw)
+        self._overlay_visible = True
+        self._preview_token += 1
+        token = self._preview_token
+        def _hide_preview():
+            # Do not hide a real translation that replaced the preview.
+            if token == self._preview_token and not self.running:
+                self.overlay.withdraw()
+                self._overlay_visible = False
+        self.root.after(3000, _hide_preview)
 
     def _bind_hotkeys(self):
         self.root.bind("<F8>", lambda e: self.toggle())
@@ -527,13 +638,14 @@ class App:
     def _toggle_auto(self):
         if self.auto_region.get():
             self.last_scan = 0.0
-            self.set_status("التعرّف التلقائي مفعّل: نمسح أسفل الشاشة ونختار موضع الحوار.")
+            self.set_status("تم تفعيل التعرّف التلقائي: جارٍ مسح أسفل الشاشة لتحديد موضع الحوار.")
             self._rescan_now()
         else:
-            self.set_status("الوضع اليدوي: عدّل المنطقة بالإعدادات والمنزلقات.")
+            self.set_status("تم تفعيل الوضع اليدوي: عدّل منطقة الحوار من الإعدادات المتقدمة (⚙).")
 
     def _rescan_now(self):
         self.last_scan = 0.0
+        self.set_status("جارٍ إعادة مسح الشاشة بحثًا عن الحوار…")
         self.capture_once(True)
 
     def _apply_preset(self, _event=None):
@@ -542,6 +654,7 @@ class App:
         self.region = PRESETS[self.preset_var.get()]
         for key, value in zip("xywh", self.region):
             self.sliders[key].set(value)
+        self.set_status(f"تم اختيار المنطقة اليدوية: {self.preset_var.get()}.")
 
     def _read_sliders(self):
         if self.auto_region.get():
@@ -593,8 +706,8 @@ class App:
         except Exception:
             pass
 
-    def _region_pixels(self, monitor):
-        x, y, w, h = self.region
+    def _region_pixels(self, monitor, region=None):
+        x, y, w, h = region or self.region
         return {
             "left": monitor["left"] + int(monitor["width"] * x / 100),
             "top": monitor["top"] + int(monitor["height"] * y / 100),
@@ -602,51 +715,94 @@ class App:
             "height": max(30, int(monitor["height"] * h / 100)),
         }
 
+    # ---------- status / diagnostics (thread-safe) ----------
+    def set_status(self, msg):
+        try:
+            self.root.after(0, lambda: self.status.config(text=msg))
+        except Exception:
+            pass
+
+    def set_diag(self, reason=""):
+        x, y, w, h = self.region
+        text = (f"التشخيص: المحرك {self.ocr.name} • المنطقة "
+                f"يسار {x}% أعلى {y}% عرض {w}% ارتفاع {h}%")
+        if reason:
+            text += f" • {reason}"
+        try:
+            self.root.after(0, lambda: self.diag.config(text=text))
+        except Exception:
+            pass
+
     # ---------- capture / OCR / translate ----------
     def toggle(self):
         if self.running:
             self.running = False
             self._sync_running_ui()
-            self.set_status("توقفت الترجمة.")
+            self.set_status("تم إيقاف الترجمة.")
             self.overlay.withdraw()
+            self._overlay_visible = False
         else:
             if self.ocr.engine is None:
-                self.set_status("محرك القراءة غير متوفر في هذا البناء.")
+                self.set_status("تعذّر البدء: محرك قراءة النص غير متاح في هذا الإصدار.")
+                self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
                 return
             self.running = True
             self.last_frame = None
+            self.last_text = ""
             self.last_scan = 0.0
+            self.last_ocr_time = 0.0
             self.empty_streak = 0
             self._sync_running_ui()
-            self.set_status("الترجمة خدامة… نراقب منطقة الحوار.")
+            self.set_status("جارٍ بدء الترجمة: مسح فوري لأسفل الشاشة بحثًا عن الحوار…")
+            self.set_diag("بدأ الفحص الآن.")
             self.worker = threading.Thread(target=self._loop, daemon=True)
             self.worker.start()
 
     def _loop(self):
         import mss
-        with mss.mss() as sct:
-            monitor = sct.monitors[1]
-            while self.running:
-                try:
-                    self._capture_and_process(sct, monitor, force=False)
-                except Exception as exc:
-                    self.root.after(0, self.set_status, f"خطأ: {exc}")
-                time.sleep(0.25)
+        while self.running:
+            try:
+                with mss.mss() as sct:
+                    monitor = sct.monitors[1] if len(sct.monitors) > 1 \
+                        else sct.monitors[0]
+                    while self.running:
+                        try:
+                            self._capture_and_process(sct, monitor, force=False)
+                        except Exception as exc:
+                            self.set_status(f"حدث خطأ أثناء الفحص: {exc}")
+                            self.set_diag("سيُعاد المحاولة تلقائيًا. تأكد أن اللعبة Borderless أو Windowed.")
+                            time.sleep(1.0)
+                        time.sleep(0.25)
+            except Exception as exc:
+                # Capture itself failed (e.g. exclusive fullscreen / display
+                # change): say so visibly and keep retrying, never die silently.
+                self.set_status(f"تعذّر التقاط الشاشة: {exc}")
+                self.set_diag("اجعل اللعبة في وضع Borderless أو Windowed ثم انتظر إعادة المحاولة.")
+                time.sleep(2.0)
 
     def capture_once(self, force=False):
         def job():
-            import mss
-            with mss.mss() as sct:
-                self._capture_and_process(sct, sct.monitors[1], force=force)
+            try:
+                import mss
+                with mss.mss() as sct:
+                    monitor = sct.monitors[1] if len(sct.monitors) > 1 \
+                        else sct.monitors[0]
+                    self._capture_and_process(sct, monitor, force=force)
+            except Exception as exc:
+                self.set_status(f"تعذّر تنفيذ الفحص: {exc}")
+                self.set_diag("تأكد أن اللعبة Borderless أو Windowed وأن البرنامج يعمل بصلاحيات عادية.")
         threading.Thread(target=job, daemon=True).start()
+
+    def _grab(self, sct, box):
+        from PIL import Image
+        shot = sct.grab(box)
+        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
     def _scan_dialogue_region(self, sct, monitor):
         """Scan the bottom of the screen, OCR blocks, pick the dialogue
-        region (biased to the bottom third). Returns (result, box) where
-        result is from choose_dialogue_region; box is the region pixels."""
-        from PIL import Image
-        # Hide our own sticker so it is not OCR'd as game text.
+        region (biased to the bottom third). Returns (result, box)."""
         self.root.after(0, self.overlay.withdraw)
+        self._overlay_visible = False
         time.sleep(0.06)
         scan_box = {
             "left": monitor["left"],
@@ -654,10 +810,8 @@ class App:
             "width": monitor["width"],
             "height": int(monitor["height"] * (100 - SCAN_TOP_PCT) / 100),
         }
-        shot = sct.grab(scan_box)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        img = self._grab(sct, scan_box)
         blocks = self.ocr.read_blocks(img)
-        # Blocks are relative to the scan image; make them screen-relative.
         y_off = scan_box["top"] - monitor["top"]
         for b in blocks:
             b["y"] += y_off
@@ -670,98 +824,159 @@ class App:
             self.root.after(0, self._set_region, result["region"], True)
             self.region = tuple(result["region"])
         else:
-            self.root.after(0, self.detected_label.config, {
-                "text": "المنطقة المكتشفة: ما لقينا حوار واضح، نستعمل المنطقة الافتراضية السفلية."})
             self.region = tuple(result["region"])
+            self.root.after(0, self.detected_label.config, {
+                "text": "المنطقة المكتشفة: لم يُعثر على حوار واضح تلقائيًا، "
+                        "تُستخدم المنطقة السفلية الافتراضية."})
         return result, self._region_pixels(monitor)
 
-    def _capture_and_process(self, sct, monitor, force=False):
-        from PIL import Image
-        scan_text = ""
-        if self.auto_region.get():
-            due = (time.time() - self.last_scan > 30
-                   or self.detected_region is None
-                   or self.empty_streak >= 3)
-            if force or due:
-                result, box = self._scan_dialogue_region(sct, monitor)
-                scan_text = result["text"] if result["source"] == "auto" else ""
-                self.empty_streak = 0
-                if scan_text and not force and not text_is_new(self.last_text, scan_text):
-                    scan_text = ""
-                if scan_text:
-                    self.last_text = scan_text
-                    t1 = time.time()
-                    try:
-                        arabic, from_cache = self.translator.translate(scan_text)
-                    except Exception:
-                        self.root.after(0, self.set_status,
-                                        "تعذّرت الترجمة — تحقق من الإنترنت.")
-                        return
-                    total = int((time.time() - t1) * 1000)
-                    source = "من الذاكرة ⚡" if from_cache else "من الإنترنت"
-                    self.root.after(0, self._show, scan_text, arabic, total,
-                                    source, box)
-                    return
-                if force:
-                    self.root.after(0, self.set_status,
-                                    "مسحنا أسفل الشاشة: ما كاش حوار واضح درك.")
-                    return
-        box = self._region_pixels(monitor)
-        shot = sct.grab(box)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-        small = img.convert("L").resize((64, 16))
-        pixels = list(small.getdata())
-        if not force and not frame_changed(self.last_frame, pixels, threshold=5.0):
-            return
-        self.last_frame = pixels
-
-        t0 = time.time()
-        text = self.ocr.read(img)
-        ocr_ms = int((time.time() - t0) * 1000)
-        if not text or len(normalize_text(text)) < 3:
-            self.empty_streak += 1
-            return
-        self.empty_streak = 0
-        if not force and not text_is_new(self.last_text, text):
-            return
+    def _translate_and_show(self, text, box, ocr_ms=0):
         self.last_text = text
-
+        self.set_status("تم العثور على نص، جارٍ ترجمته الآن…")
+        self.set_diag(f"آخر نص إنجليزي: {text[:90]}")
         t1 = time.time()
         try:
             arabic, from_cache = self.translator.translate(text)
-        except Exception:
-            self.root.after(0, self.set_status, "تعذّرت الترجمة — تحقق من الإنترنت.")
+        except Exception as exc:
+            self.set_status("تعذّرت الترجمة: تحقق من اتصال الإنترنت ثم أعد المحاولة.")
+            self.set_diag(f"آخر نص إنجليزي: {text[:70]} • خطأ الترجمة: {exc}")
+            return
+        if not arabic:
+            self.set_status("تعذّرت الترجمة: لم يُرجع محرك الترجمة أي نتيجة. تحقق من الإنترنت.")
+            self.set_diag(f"آخر نص إنجليزي: {text[:90]}")
             return
         total = ocr_ms + int((time.time() - t1) * 1000)
-        source = "من الذاكرة ⚡" if from_cache else "من الإنترنت"
+        source = "من الذاكرة المؤقتة ⚡" if from_cache else "من الإنترنت"
         self.root.after(0, self._show, text, arabic, total, source, box)
 
+    def _capture_and_process(self, sct, monitor, force=False):
+        if self.ocr.engine is None:
+            self.set_status("محرك قراءة النص غير متاح، لن تعمل الترجمة.")
+            self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
+            return
+
+        # --- automatic region: scan, then ALWAYS fall back to OCR of the
+        # bottom region instead of doing nothing when auto finds nothing.
+        if self.auto_region.get():
+            scan_due = (force or self.detected_region is None
+                        and time.time() - self.last_scan > 5
+                        or time.time() - self.last_scan > 30
+                        or self.empty_streak >= 4
+                        and time.time() - self.last_scan > 5)
+            if scan_due:
+                self.set_status("جارٍ مسح أسفل الشاشة بحثًا عن موضع الحوار…")
+                result, box = self._scan_dialogue_region(sct, monitor)
+                if result["source"] == "auto" and is_meaningful_text(result["text"]):
+                    self.empty_streak = 0
+                    if force or text_is_new(self.last_text, result["text"]):
+                        self._translate_and_show(result["text"], box)
+                    else:
+                        self.set_status("الحوار نفسه ما يزال ظاهرًا، الترجمة معروضة.")
+                        self.root.after(0, self.overlay.deiconify)
+                        self.root.after(0, self.overlay.lift)
+                        self._overlay_visible = True
+                    return
+                # Auto found nothing clear: OCR the fallback bottom region now.
+                self.set_status("لم يُعثر على حوار واضح تلقائيًا، جارٍ فحص المنطقة السفلية الافتراضية…")
+                fallback_box = self._region_pixels(
+                    monitor, PRESETS["حوار سفلي (افتراضي)"])
+                t0 = time.time()
+                fallback_text = self.ocr.read(self._grab(sct, fallback_box))
+                self.last_ocr_time = time.time()
+                decision = fallback_decision(result, fallback_text)
+                if decision["action"] == "translate":
+                    self.empty_streak = 0
+                    if force or text_is_new(self.last_text, decision["text"]):
+                        self._translate_and_show(
+                            decision["text"], fallback_box,
+                            ocr_ms=int((time.time() - t0) * 1000))
+                    return
+                self.empty_streak += 1
+                self.set_status("لم يُعثر على نص حوار في أسفل الشاشة. تأكد أن الحوار ظاهر وأن اللعبة Borderless أو Windowed، وما يزال الفحص مستمرًا.")
+                self.set_diag("آخر فحص: لا نص مقروء في المنطقة السفلية.")
+                if force:
+                    return
+                # fall through to normal region watching below
+
+        # --- watch current region (manual, detected, or fallback) ---
+        box = self._region_pixels(monitor)
+        sticker_was_visible = self._overlay_visible
+        if sticker_was_visible:
+            self.root.after(0, self.overlay.withdraw)
+            self._overlay_visible = False
+            time.sleep(0.06)
+        img = self._grab(sct, box)
+        small = img.convert("L").resize((96, 24))
+        pixels = list(small.getdata())
+        changed = frame_changed(self.last_frame, pixels, threshold=1.2)
+        retry_due = time.time() - self.last_ocr_time > 1.5
+        if not force and not changed and not retry_due:
+            if sticker_was_visible:
+                self.root.after(0, self.overlay.deiconify)
+                self.root.after(0, self.overlay.lift)
+                self._overlay_visible = True
+            return
+        self.last_frame = pixels
+        self.last_ocr_time = time.time()
+        t0 = time.time()
+        text = self.ocr.read(img)
+        ocr_ms = int((time.time() - t0) * 1000)
+        if not is_meaningful_text(text):
+            self.empty_streak += 1
+            if force or self.empty_streak in (1, 4, 12):
+                self.set_status("لم يُعثر على نص حوار مقروء في المنطقة الحالية. تأكد أن الحوار ظاهر وأن اللعبة Borderless أو Windowed، وما يزال الفحص مستمرًا.")
+                self.set_diag("آخر فحص: لا نص مقروء. جرّب تكبير خط الحوار في إعدادات اللعبة.")
+            return
+        self.empty_streak = 0
+        if not force and not text_is_new(self.last_text, text):
+            if sticker_was_visible:
+                self.root.after(0, self.overlay.deiconify)
+                self.root.after(0, self.overlay.lift)
+                self._overlay_visible = True
+            return
+        self._translate_and_show(text, box, ocr_ms=ocr_ms)
+
     def _show(self, english, arabic, total_ms, source, box):
+        self._preview_token += 1
         self.overlay_label.config(text=shape_arabic(arabic))
         self.overlay.update_idletasks()
         w, h = self.overlay.winfo_reqwidth(), self.overlay.winfo_reqheight()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x = box["left"] + max(0, (box["width"] - w) // 2)
         y = box["top"] + max(0, box["height"] - h)
+        x = max(0, min(x, max(0, sw - w)))
+        y = max(0, min(y, max(0, sh - h)))
         self.overlay.geometry(f"+{x}+{y}")
+        self.overlay.attributes("-topmost", True)
         self.overlay.deiconify()
         self.overlay.lift()
+        self._overlay_visible = True
         self.latency.config(text=f"زمن الترجمة: {total_ms}ms  ({source})")
         self.last_en.config(text=english)
-        self.set_status("تمت الترجمة.")
+        self.set_status("تمت الترجمة وعرضها فوق اللعبة.")
+        self.set_diag(f"آخر نص إنجليزي: {english[:90]}")
         self._refresh_stats()
+        if self.running:
+            self.root.after(1200, self._keep_overlay_on_top)
+
+    def _keep_overlay_on_top(self):
+        if self.running and self.overlay.winfo_viewable():
+            try:
+                self.overlay.attributes("-topmost", True)
+                self.overlay.lift()
+            except Exception:
+                pass
+            self.root.after(1200, self._keep_overlay_on_top)
 
     def _refresh_stats(self):
         total = self.translator.hits + self.translator.misses
         rate = f"{round(100 * self.translator.hits / total)}%" if total else "—"
         self.cache_stats.config(
-            text=f"المخزنة: {len(self.cache)} جملة  •  ذاكرة: {self.translator.hits}  •  "
-                 f"إنترنت: {self.translator.misses}  •  النسبة: {rate}")
-
-    def set_status(self, msg):
-        self.status.config(text=msg)
-
+            text=f"الجمل المحفوظة: {len(self.cache)}  •  من الذاكرة: {self.translator.hits}  •  "
+                 f"من الإنترنت: {self.translator.misses}  •  نسبة الذاكرة: {rate}")
 
 def main():
+    enable_dpi_awareness()
     root = tk.Tk()
     App(root)
     root.mainloop()
