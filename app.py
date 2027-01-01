@@ -21,22 +21,42 @@ from core import (SCAN_TOP_PCT, START_TEST_DURATION_MS, TEST_DURATION_MS,
 
 
 def app_dir() -> str:
-    """Folder for cache.json: beside the exe when frozen, else script dir.
-    Falls back to %APPDATA%\\Translator-dz if not writable."""
+    """Writable folder for cache.json/settings.json.
+
+    Portable copies keep data beside the exe. Installed copies under
+    Program Files (or any non-writable folder) use
+    %APPDATA%\\Translator-dz, so cache/settings always save without admin.
+    """
     if getattr(sys, "frozen", False):
-        base = os.path.dirname(sys.executable)
+        base = os.path.dirname(os.path.abspath(sys.executable))
     else:
         base = os.path.dirname(os.path.abspath(__file__))
-    try:
-        probe = os.path.join(base, ".write_probe")
-        with open(probe, "w") as f:
-            f.write("x")
-        os.remove(probe)
-        return base
-    except Exception:
-        fallback = os.path.join(os.environ.get("APPDATA", base), "Translator-dz")
-        os.makedirs(fallback, exist_ok=True)
-        return fallback
+
+    protected_roots = [
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("SystemRoot", ""),
+    ]
+    base_norm = os.path.normcase(os.path.abspath(base))
+    under_protected = any(
+        root and (base_norm == os.path.normcase(os.path.abspath(root))
+                  or base_norm.startswith(
+                      os.path.normcase(os.path.abspath(root)) + os.sep))
+        for root in protected_roots)
+    if not under_protected:
+        try:
+            probe = os.path.join(base, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("x")
+            os.remove(probe)
+            return base
+        except Exception:
+            pass
+    appdata = (os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+               or os.path.expanduser("~"))
+    fallback = os.path.join(appdata, "Translator-dz")
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
 
 
 CACHE_PATH = os.path.join(app_dir(), "cache.json")
@@ -48,7 +68,7 @@ def resource_path(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 
 # Professional Arabic fonts bundled with the program (Tajawal + Cairo,
 # OFL-licensed; see fonts/*-OFL.txt). Registered privately on Windows so
