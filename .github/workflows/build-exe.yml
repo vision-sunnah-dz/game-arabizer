@@ -30,7 +30,7 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
-      - name: Build EXE (one file, windowed)
+      - name: Build portable EXE (one file, windowed)
         run: >
           pyinstaller --onefile --windowed --name Translator-dz
           --icon icon.ico
@@ -41,15 +41,53 @@ jobs:
           --hidden-import bidi.algorithm
           app.py
 
-      - name: Upload artifact
+      - name: Install Inno Setup if needed
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --yes --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using Inno Setup compiler: $iscc"
+
+      - name: Build installer (desktop shortcut included)
+        shell: pwsh
+        run: |
+          $isccDir = Split-Path -Parent $env:ISCC_PATH
+          $arabicFile = Join-Path $isccDir "Languages\Arabic.isl"
+          $args = @("installer.iss")
+          if (-not (Test-Path $arabicFile)) {
+            Write-Warning "Arabic.isl not found; building installer with English only."
+            $args = @("/DNO_ARABIC", "installer.iss")
+          }
+          & $env:ISCC_PATH @args
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+          foreach ($file in @("dist\Translator-dz.exe", "dist\Translator-dz-Setup.exe")) {
+            if (-not (Test-Path $file)) { throw "Missing build output: $file" }
+            Get-Item $file | Select-Object FullName, Length
+          }
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Translator-dz-windows
-          path: dist/Translator-dz.exe
+          path: |
+            dist/Translator-dz.exe
+            dist/Translator-dz-Setup.exe
           if-no-files-found: error
 
       - name: Publish release (tags and manual runs)
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Translator-dz.exe
+          files: |
+            dist/Translator-dz.exe
+            dist/Translator-dz-Setup.exe
           generate_release_notes: true
