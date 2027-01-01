@@ -37,6 +37,20 @@ jobs:
           --add-data "icon.png;."
           --add-data "fonts;fonts"
           --collect-all rapidocr_onnxruntime
+          --collect-all onnxruntime
+          --collect-all mss
+          --collect-all keyboard
+          --collect-all deep_translator
+          --collect-all PIL
+          --hidden-import rapidocr_onnxruntime
+          --hidden-import onnxruntime
+          --hidden-import mss
+          --hidden-import keyboard
+          --hidden-import deep_translator
+          --hidden-import PIL.Image
+          --hidden-import PIL.ImageDraw
+          --hidden-import PIL.ImageFont
+          --hidden-import numpy
           --hidden-import arabic_reshaper
           --hidden-import bidi.algorithm
           app.py
