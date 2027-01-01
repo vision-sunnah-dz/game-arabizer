@@ -61,6 +61,21 @@ def app_dir() -> str:
 
 CACHE_PATH = os.path.join(app_dir(), "cache.json")
 SETTINGS_PATH = os.path.join(os.path.dirname(CACHE_PATH), "settings.json")
+LOG_PATH = os.path.join(os.path.dirname(CACHE_PATH), "translator-dz.log")
+_LOG_LOCK = threading.Lock()
+
+
+def log_event(message):
+    """Append a diagnostic line; never let logging break translation."""
+    try:
+        with _LOG_LOCK:
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 1_000_000:
+                os.replace(LOG_PATH, LOG_PATH + ".old")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(f"[{stamp}] {message}\n")
+    except Exception:
+        pass
 
 
 def resource_path(name: str) -> str:
@@ -68,7 +83,7 @@ def resource_path(name: str) -> str:
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 
 # Professional Arabic fonts bundled with the program (Tajawal + Cairo,
 # OFL-licensed; see fonts/*-OFL.txt). Registered privately on Windows so
@@ -161,20 +176,50 @@ class OcrEngine:
         self.engine = None
         self.name = "غير متاح"
         self.error = ""
+        self.last_error = ""
         try:
             from rapidocr_onnxruntime import RapidOCR
-            self.engine = RapidOCR()
+            kwargs = {}
+            # In a PyInstaller onefile build models live under sys._MEIPASS;
+            # pass them explicitly so RapidOCR never looks beside the .exe.
+            model_dirs = []
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                model_dirs.append(os.path.join(
+                    meipass, "rapidocr_onnxruntime", "models"))
+            try:
+                import rapidocr_onnxruntime as _rapid_pkg
+                model_dirs.append(os.path.join(
+                    os.path.dirname(_rapid_pkg.__file__), "models"))
+            except Exception:
+                pass
+            wanted = {
+                "det_model_path": ("ch_PP-OCRv3_det_infer.onnx", "det.onnx"),
+                "cls_model_path": ("ch_ppocr_mobile_v2.0_cls_infer.onnx", "cls.onnx"),
+                "rec_model_path": ("ch_PP-OCRv3_rec_infer.onnx", "rec.onnx"),
+            }
+            for param, names in wanted.items():
+                for folder in model_dirs:
+                    found = next((os.path.join(folder, n) for n in names
+                                  if os.path.exists(os.path.join(folder, n))), None)
+                    if found:
+                        kwargs[param] = found
+                        break
+            self.engine = RapidOCR(**kwargs)
             self.name = "RapidOCR"
+            log_event(f"OCR engine ready: RapidOCR models={kwargs or 'package defaults'}")
             return
         except Exception as exc:
-            self.error = f"RapidOCR: {exc}"
+            self.error = f"RapidOCR: {type(exc).__name__}: {exc}"
+            log_event(f"OCR init failed: {self.error}")
         try:
             import pytesseract  # noqa: F401
             self.engine = "tesseract"
             self.name = "Tesseract"
         except Exception as exc:
             self.engine = None
-            self.error = (self.error + f" | Tesseract: {exc}").strip(" |")
+            self.error = (self.error + f" | Tesseract: {type(exc).__name__}: {exc}").strip(" |")
+            log_event(f"OCR fallback unavailable: {self.error}")
 
     @staticmethod
     def _preprocess(pil_image):
@@ -205,14 +250,24 @@ class OcrEngine:
             processed, scale = self._preprocess(pil_image)
         except Exception:
             processed, scale = pil_image, 1.0
-        blocks = self._read_blocks_raw(processed)
+        try:
+            blocks = self._read_blocks_raw(processed)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            log_event(f"OCR preprocessed read failed: {self.last_error}")
+            blocks = []
         if blocks:
             if scale != 1.0:
                 for b in blocks:
                     b["x"] /= scale; b["y"] /= scale
                     b["w"] /= scale; b["h"] /= scale
             return blocks
-        return self._read_blocks_raw(pil_image)
+        try:
+            return self._read_blocks_raw(pil_image)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            log_event(f"OCR original read failed: {self.last_error}")
+            return []
 
     def _read_blocks_raw(self, pil_image):
         if self.engine is None:
@@ -322,6 +377,8 @@ class App:
         self._real_shown = False
         self._start_generation = 0
         self._save_after_id = None
+        self.hotkey_error = ""
+        self.hotkeys_ready = False
         register_bundled_fonts(root)
 
         self._style()
@@ -339,8 +396,8 @@ class App:
             self.set_status("تنبيه: محرك قراءة النص غير متاح، لن تعمل الترجمة.")
             self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
         else:
-            self.set_status("جاهز. اضغط «اختبار ظهور الترجمة» لمعاينة حجم الملصق وشكله، أو «بدء الترجمة» (F8). اجعل اللعبة في وضع Borderless أو Windowed.")
-            self.set_diag("لم يبدأ الفحص بعد.")
+            self.set_status("جاهز. اضغط «اختبار ظهور الترجمة» لمعاينة حجم الملصق وشكله، أو اضغط F أو F8 لبدء الترجمة. اجعل اللعبة في وضع Borderless أو Windowed.")
+            self.set_diag("لم يبدأ الفحص بعد. زر F يفعّل الترجمة حتى أثناء تركيز اللعبة." if self.hotkeys_ready else f"تعذّر تفعيل الاختصارات العامة: {self.hotkey_error} — استعمل زر البدء داخل البرنامج.")
 
     # ---------- styling ----------
     def _style(self):
@@ -439,7 +496,7 @@ class App:
 
         # main column: actions
         self.start_btn = tk.Button(
-            main_col, text="▶   ابدأ الترجمة      (F8)", command=self.toggle,
+            main_col, text="▶   ابدأ الترجمة      (F / F8)", command=self.toggle,
             bg=ACCENT, fg="white", activebackground=ACCENT_D,
             activeforeground="white", relief="flat",
             font=(FONT, 16, "bold"), pady=16, cursor="hand2")
@@ -458,6 +515,14 @@ class App:
             highlightbackground=GOLD, highlightthickness=1,
             font=(FONT, 13, "bold"), pady=12, cursor="hand2")
         self.test_btn.pack(fill="x", pady=(0, 10))
+        self.selftest_btn = tk.Button(
+            main_col, text="🩺   فحص شامل للبرنامج",
+            command=self._run_self_test,
+            bg=CARD, fg=ACCENT_BRIGHT, activebackground=CARD2,
+            activeforeground=ACCENT_BRIGHT, relief="flat",
+            highlightbackground=BORDER, highlightthickness=1,
+            font=(FONT, 12, "bold"), pady=10, cursor="hand2")
+        self.selftest_btn.pack(fill="x", pady=(0, 10))
 
         # auto-detect card (target icon + switch both toggle)
         auto_card = self._card(main_col)
@@ -580,7 +645,7 @@ class App:
         footer.pack(fill="x", padx=22, pady=(8, 14))
         tk.Label(footer, text=f"الإصدار {VERSION}  •  dz", bg=BG, fg=MUTED,
                  font=(FONT, 10)).pack(side="left")
-        tk.Label(footer, text="Esc إخفاء الملصق",
+        tk.Label(footer, text="F / F8 بدء وإيقاف  •  F9 ترجمة الآن  •  Esc إخفاء الملصق",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=18)
         # cache stats (list icon opens cache folder)
         cache_box = tk.Frame(footer, bg=BG)
@@ -646,10 +711,10 @@ class App:
 
     def _sync_running_ui(self):
         if self.running:
-            self.start_btn.config(text="⏸   إيقاف الترجمة      (F8)", bg=DANGER)
+            self.start_btn.config(text="⏸   إيقاف الترجمة      (F / F8)", bg=DANGER)
             self.status_pill.config(text="●  الترجمة تعمل", fg="#fca5a5")
         else:
-            self.start_btn.config(text="▶   ابدأ الترجمة      (F8)", bg=ACCENT)
+            self.start_btn.config(text="▶   ابدأ الترجمة      (F / F8)", bg=ACCENT)
             self.status_pill.config(text="●  جاهز للترجمة", fg=ACCENT_BRIGHT)
 
     # ---------- fonts / settings ----------
@@ -832,17 +897,128 @@ class App:
     # Backwards-compatible alias (logo/eye/preview clicks).
     _preview_overlay = _show_test_overlay
 
+    def _typing_in_app(self):
+        """True only when this app is focused and an editable field has
+        focus, so F still works while the game is focused."""
+        try:
+            focused = self.root.focus_displayof()
+            if focused is None:
+                return False
+            return focused.winfo_class() in (
+                "Entry", "Text", "TCombobox", "Combobox")
+        except Exception:
+            return False
+
+    def _hotkey_toggle(self):
+        if self._typing_in_app():
+            return
+        log_event("Hotkey F/F8 pressed: toggling translation")
+        self.toggle()
+
     def _bind_hotkeys(self):
-        self.root.bind("<F8>", lambda e: self.toggle())
+        self.root.bind("<F8>", lambda e: self._hotkey_toggle())
         self.root.bind("<F9>", lambda e: self.capture_once(True))
         self.root.bind("<Escape>", lambda e: self._hide_overlay())
+        self.root.bind("<KeyPress-f>", lambda e: self._hotkey_toggle())
+        self.root.bind("<KeyPress-F>", lambda e: self._hotkey_toggle())
         try:
             import keyboard
-            keyboard.add_hotkey("f8", lambda: self.root.after(0, self.toggle))
-            keyboard.add_hotkey("f9", lambda: self.root.after(0, lambda: self.capture_once(True)))
-            keyboard.add_hotkey("esc", lambda: self.root.after(0, self._hide_overlay))
-        except Exception:
-            pass
+            keyboard.add_hotkey(
+                "f", lambda: self.root.after(0, self._hotkey_toggle),
+                suppress=False)
+            keyboard.add_hotkey(
+                "f8", lambda: self.root.after(0, self._hotkey_toggle))
+            keyboard.add_hotkey(
+                "f9", lambda: self.root.after(
+                    0, lambda: self.capture_once(True)))
+            keyboard.add_hotkey(
+                "esc", lambda: self.root.after(0, self._hide_overlay))
+            self.hotkeys_ready = True
+            log_event("Global hotkeys ready: F, F8, F9, Esc")
+        except Exception as exc:
+            self.hotkeys_ready = False
+            self.hotkey_error = f"{type(exc).__name__}: {exc}"
+            log_event(f"Global hotkey registration failed: {self.hotkey_error}")
+
+    # ---------- built-in self-test ----------
+    def _run_self_test(self):
+        self.set_status("جارٍ الفحص الشامل: التقاط الشاشة، قراءة نص إنجليزي، الترجمة، وعرض الملصق…")
+        self.set_diag("الفحص الشامل قيد التنفيذ.")
+        log_event("Self-test started")
+        threading.Thread(target=self._self_test_job, daemon=True).start()
+
+    def _self_test_job(self):
+        results = []
+
+        def record(stage, ok, detail):
+            results.append((stage, ok, detail))
+            log_event(f"SELF-TEST {stage}: {'OK' if ok else 'FAIL'} - {detail}")
+
+        try:
+            import mss
+            with mss.mss() as sct:
+                monitor = sct.monitors[1] if len(sct.monitors) > 1 \
+                    else sct.monitors[0]
+                img = self._grab(sct, self._region_pixels(monitor))
+            record("التقاط الشاشة", img.width > 0 and img.height > 0,
+                   f"{img.width}x{img.height}")
+        except Exception as exc:
+            record("التقاط الشاشة", False, f"{type(exc).__name__}: {exc}")
+
+        sample = "The door is open. Follow me now."
+        try:
+            if self.ocr.engine is None:
+                raise RuntimeError(self.ocr.error or "محرك OCR غير متاح")
+            from PIL import Image, ImageDraw, ImageFont
+            canvas = Image.new("RGB", (1500, 320), "black")
+            draw = ImageDraw.Draw(canvas)
+            font = None
+            for candidate in (
+                    resource_path(os.path.join("fonts", "Tajawal-Bold.ttf")),
+                    "arial.ttf", "DejaVuSans-Bold.ttf"):
+                try:
+                    font = ImageFont.truetype(candidate, 72)
+                    break
+                except Exception:
+                    continue
+            draw.text((50, 110), sample, fill="white", font=font)
+            ocr_text = self.ocr.read(canvas)
+            ok = "door" in ocr_text.lower() and "open" in ocr_text.lower()
+            detail = f"النص المقروء: {ocr_text or 'لا شيء'}"
+            if self.ocr.last_error:
+                detail += f" | خطأ: {self.ocr.last_error}"
+            record("قراءة النص OCR", ok, detail)
+        except Exception as exc:
+            record("قراءة النص OCR", False, f"{type(exc).__name__}: {exc}")
+
+        try:
+            arabic, from_cache = self.translator.translate(sample)
+            record("الترجمة", bool(arabic),
+                   f"{arabic or 'لا نتيجة'} "
+                   f"({'من الذاكرة' if from_cache else 'من Google'})")
+        except Exception as exc:
+            record("الترجمة", False, f"{type(exc).__name__}: {exc}")
+
+        try:
+            self.root.after(0, lambda: self._show_test_overlay())
+            record("عرض الملصق", True, "تم إرسال ملصق الاختبار إلى الشاشة")
+        except Exception as exc:
+            record("عرض الملصق", False, f"{type(exc).__name__}: {exc}")
+
+        failed = [r for r in results if not r[1]]
+        summary = " • ".join(
+            f"{stage}: {'ناجح' if ok else 'فاشل'}"
+            for stage, ok, _ in results)
+        if failed:
+            stage, _, detail = failed[0]
+            self.set_status(
+                f"الفحص الشامل: توقّف عند مرحلة «{stage}». {detail}")
+        else:
+            self.set_status(
+                "الفحص الشامل ناجح كاملًا: الالتقاط والقراءة والترجمة والملصق تعمل.")
+        self.set_diag(summary + f" • السجل: {LOG_PATH}")
+        self.root.after(0, lambda: self.last_en.config(
+            text=" | ".join(f"{s}: {d}" for s, _, d in results)))
 
     # ---------- region ----------
     def _toggle_auto(self):
@@ -952,6 +1128,7 @@ class App:
             self.running = False
             self._start_generation += 1
             self._sync_running_ui()
+            log_event("Translation stopped")
             self.set_status("تم إيقاف الترجمة.")
             self._hide_overlay()
         else:
@@ -959,6 +1136,7 @@ class App:
                 self.set_status("تعذّر البدء: محرك قراءة النص غير متاح في هذا الإصدار.")
                 self.set_diag(f"سبب تعذّر القراءة: {self.ocr.error or 'غير معروف'}")
                 return
+            log_event(f"Start requested. OCR={self.ocr.name} region={self.region} auto={self.auto_region.get()}")
             self.running = True
             self.last_frame = None
             self.last_text = ""
@@ -1055,12 +1233,14 @@ class App:
 
     def _translate_and_show(self, text, box, ocr_ms=0):
         self.last_text = text
+        log_event(f"OCR text found region={self.region}: {text!r}")
         self.set_status("تم العثور على نص، جارٍ ترجمته الآن…")
         self.set_diag(f"آخر نص إنجليزي: {text[:90]}")
         t1 = time.time()
         try:
             arabic, from_cache = self.translator.translate(text)
         except Exception as exc:
+            log_event(f"Translation failed for {text!r}: {type(exc).__name__}: {exc}")
             self.set_status("تعذّرت الترجمة: تحقق من اتصال الإنترنت ثم أعد المحاولة.")
             self.set_diag(f"آخر نص إنجليزي: {text[:70]} • خطأ الترجمة: {exc}")
             return
@@ -1115,6 +1295,7 @@ class App:
                             ocr_ms=int((time.time() - t0) * 1000))
                     return
                 self.empty_streak += 1
+                log_event(f"No dialogue text found. region={self.region} ocr_error={self.ocr.last_error}")
                 self.set_status("لم يُعثر على نص حوار في أسفل الشاشة. تأكد أن الحوار ظاهر وأن اللعبة Borderless أو Windowed، وما يزال الفحص مستمرًا.")
                 self.set_diag("آخر فحص: لا نص مقروء في المنطقة السفلية.")
                 if force:
@@ -1172,6 +1353,7 @@ class App:
         self._overlay_visible = True
         self.latency.config(text=f"زمن الترجمة: {total_ms}ms  ({source})")
         self.last_en.config(text=english)
+        log_event(f"Translation shown: {english!r} -> {arabic!r} ({total_ms}ms, {source})")
         self.set_status("تمت الترجمة وعرضها فوق اللعبة.")
         self.set_diag(f"آخر نص إنجليزي: {english[:90]}")
         self._refresh_stats()

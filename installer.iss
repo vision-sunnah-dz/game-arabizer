@@ -3,7 +3,7 @@
 ; Creates a Desktop shortcut by default, plus Start Menu shortcuts and an uninstaller.
 
 #define MyAppName "Translator dz"
-#define MyAppVersion "0.1.7"
+#define MyAppVersion "0.1.8"
 #define MyAppPublisher "Translator dz"
 #define MyAppExeName "Translator-dz.exe"
 #define MyAppURL "https://github.com/vision-sunnah-dz/game-arabizer"
